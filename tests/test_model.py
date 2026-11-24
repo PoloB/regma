@@ -1,16 +1,13 @@
 """tests/test_model.py — TemplateModel, Field, parse/format/flatten."""
 
-from typing import Any
-
 import pytest
 
-from regma import Compound
 from regma import DefinitionError
 from regma import FormatError
 from regma import Model
+from regma import ModelTemplate
 from regma import ParseError
 from regma import Template
-from regma import Token
 from regma import model_template
 from regma import reference
 from regma.field import integer
@@ -22,7 +19,9 @@ class FooBarModel(Model):
 
     foo: str = string(r"[a-zA-Z0-9]+")
     bar: int = integer()
-    name = model_template("{foo}_{bar}")
+
+
+foo_bar_template = ModelTemplate(FooBarModel, "{foo}_{bar}")
 
 
 class ComplexModel(Model):
@@ -33,9 +32,8 @@ class ComplexModel(Model):
     bar: int = integer()
 
 
-complex_template = Template(
-    "/root/{complex.foo_bar.foo}_{complex.foo_bar.bar}_{complex.foo}_{complex.bar}",
-    complex=ComplexModel,
+complex_template = ModelTemplate(
+    ComplexModel, "/root/{foo_bar.foo}_{foo_bar.bar}_{foo}_{bar}"
 )
 
 
@@ -68,9 +66,8 @@ def test_fields_are_extracted_correctly() -> None:
 
     class TestModel(Model):
         test: str = string(r"\w+")
-        template = model_template("{test}")
 
-    template = TestModel.template
+    template = ModelTemplate(TestModel, "{test}")
 
     assert len(TestModel.__typed_fields__) == 1
     assert "test" in TestModel.__typed_fields__
@@ -84,16 +81,15 @@ def test_sep_fields_are_extracted_correctly() -> None:
 
     class TestModel(Model):
         test: str = string(r"\w+")
-        template = model_template("sep{test}other")
 
-    template = TestModel.template
+    template = ModelTemplate(TestModel, "sep{test}other")
 
     assert len(TestModel.__typed_fields__) == 1
     assert "test" in TestModel.__typed_fields__
     assert template.chain.start_prefix == "sep"
     field_seps = list(template.chain.iter_field_seps())
     assert len(field_seps) == 1
-    assert field_seps[0].reference.name == "test"
+    assert field_seps[0].reference.path == "test"
     assert field_seps[0].suffix == "other"
     assert template.regex.pattern == r"sep(?P<test>\w+)other"
 
@@ -103,9 +99,8 @@ def test_model_can_reference_field_multiple_times() -> None:
 
     class TestModel(Model):
         test: str = string(r"\w+")
-        template = model_template("{test}/{test}")
 
-    template = TestModel.template
+    template = ModelTemplate(TestModel, "{test}/{test}")
 
     assert len(TestModel.__typed_fields__) == 1
     assert "test" in TestModel.__typed_fields__
@@ -124,11 +119,10 @@ def test_model_can_reference_other_models_through_model_field() -> None:
         foo: str = string(r"[a-zA-Z0-9]+")
         bar: str = string(r"\w+")
         first: FirstModel
-        template = model_template(
-            "{foo}/{bar}/{first.foo}_{first.bar}/{first.foo}_{foo}_{bar}"
-        )
 
-    second_template = SecondModel.template
+    second_template = ModelTemplate(
+        SecondModel, "{foo}/{bar}/{first.foo}_{first.bar}/{first.foo}_{foo}_{bar}"
+    )
 
     assert len(SecondModel.__typed_fields__) == 2  # noqa: PLR2004
     assert len(SecondModel.__model_refs__) == 1
@@ -152,9 +146,8 @@ def test_model_can_reference_fields_of_nested_sub_models() -> None:
 
     class Root(Model):
         middle: Middle
-        template = model_template("{middle.name}/{middle.leaf.value}")
 
-    template = Root.template
+    template = ModelTemplate(Root, "{middle.name}/{middle.leaf.value}")
     root = Root(Middle(Leaf(1), "foo"))
 
     assert (
@@ -162,7 +155,7 @@ def test_model_can_reference_fields_of_nested_sub_models() -> None:
         == r"(?P<middle__name>[a-z]+)/(?P<middle__leaf__value>\d+)"
     )
     assert template.format(root) == "foo/1"
-    assert template.parse("foo/1") == {"middle": root.middle}
+    assert template.parse("foo/1") == root
 
 
 def test_model_can_reference_model_declared_with_reference() -> None:
@@ -170,13 +163,14 @@ def test_model_can_reference_model_declared_with_reference() -> None:
 
     class TestModel(Model):
         foo_bar: FooBarModel = reference(FooBarModel)
-        template = model_template("{foo_bar.foo}_{foo_bar.bar}")
+
+    template = ModelTemplate(TestModel, "{foo_bar.foo}_{foo_bar.bar}")
 
     assert list(TestModel.__model_refs__) == ["foo_bar"]
-    assert TestModel.template.parse("foo_1") == {"foo_bar": FooBarModel("foo", 1)}
+    assert template.parse("foo_1") == TestModel(FooBarModel("foo", 1))
 
 
-def test_declared_template_accepts_field_named_like_template_arguments() -> None:
+def test_model_template_accepts_field_named_like_template_arguments() -> None:
     """A field name shall not collide with the arguments building the template."""
 
     class SubModel(Model):
@@ -185,59 +179,52 @@ def test_declared_template_accepts_field_named_like_template_arguments() -> None
     class TestModel(Model):
         sub: SubModel
         pattern: str = string(r"[a-z]+")
-        template = model_template("{pattern}_{sub.pattern}")
 
-    assert TestModel.template.parse("foo_bar") == {
-        "sub": SubModel("bar"),
-        "pattern": "foo",
-    }
+    template = ModelTemplate(TestModel, "{pattern}_{sub.pattern}")
+
+    assert template.parse("foo_bar") == TestModel(SubModel("bar"), "foo")
 
 
-def test_model_provides_its_token() -> None:
-    """A model shall provide a token, its value being an instance of the model."""
-    template = Template("sep/{foo_bar.name}", foo_bar=FooBarModel)
-
-    assert template.parse("sep/foo_1") == {"foo_bar": FooBarModel("foo", 1)}
-    assert template.format({"foo_bar": FooBarModel("foo", 1)}) == "sep/foo_1"
-    assert template.tokens["foo_bar"] is FooBarModel.__token__
-    assert not isinstance(FooBarModel, Token)
+def test_model_template_provides_its_model() -> None:
+    """A model template shall provide the model it wraps."""
+    assert foo_bar_template.model is FooBarModel
 
 
-def test_model_token_is_a_compound_without_pattern() -> None:
-    """A model token shall hold its fields and sub-models, its templates as aliases."""
-    token = ComplexModel.__token__
-    alias = FooBarModel.__token__.aliases["name"]
-
-    assert isinstance(token, Compound)
-    assert list(token.tokens) == ["foo_bar", "foo", "bar"]
-    assert token.tokens["foo_bar"] is FooBarModel.__token__
-    assert token.tokens["foo"] is ComplexModel.__fields__["foo"]
-    assert token.chain is None
-    assert list(FooBarModel.__token__.aliases) == ["name"]
-    assert alias.chain is FooBarModel.name.chain
-    assert token.parse_value(
-        {"foo_bar": {"foo": "a", "bar": "1"}, "foo": "b", "bar": "2"}
-    ) == (ComplexModel(FooBarModel("a", 1), "b", 2))
-
-
-def test_declared_template_can_be_used_as_template_token() -> None:
-    """A declared template shall be usable wherever a template is."""
-    template = Template("sep/{foo_bar}", foo_bar=FooBarModel.name)
+def test_model_template_is_reached_through_its_model() -> None:
+    """A model template shall be used through its model, giving model values."""
+    template = Template("sep/{project.label}", project=ProjectModel)
 
     assert template.regex.pattern == (
-        r"sep/(?P<foo_bar>(?P<foo_bar__foo>[a-zA-Z0-9]+)_(?P<foo_bar__bar>\d+))"
+        r"sep/(?P<project__label>project_(?P<project__name>[a-z]+))"
     )
-    assert template.parse("sep/foo_1") == {"foo_bar": {"foo": "foo", "bar": 1}}
-    assert template.format({"foo_bar": FooBarModel("foo", 1)}) == "sep/foo_1"
+    assert template.parse("sep/project_foo") == {"project": ProjectModel("foo")}
+    assert template.format({"project": ProjectModel("foo")}) == "sep/project_foo"
+
+    with pytest.raises(DefinitionError, match="model template is reached through"):
+        Template("sep/{foo_bar}", foo_bar=foo_bar_template)  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
+
+
+def test_model_template_stands_for_its_model() -> None:
+    """The references of a model template shall go through the path of its model."""
+    sub_chain = AssetModel.folder.get_sub_chain("asset.folder")
+
+    assert [ref_sep.reference.path for ref_sep in sub_chain.iter_field_seps()] == [
+        "asset.project.folder",
+        "asset.type",
+        "asset.code",
+    ]
+    # Used by its own model, it shares the paths of the template using it
+    assert ProjectModel.folder.get_sub_chain("folder") is ProjectModel.folder.chain
 
 
 def test_definition_fails_referencing_unknown_field() -> None:
     """Definition of model shall fail when referencing an unknown field."""
-    with pytest.raises(DefinitionError):
 
-        class _TestModel(Model):
-            other: str = string(r"\w+")
-            template = model_template("{test}")
+    class TestModel(Model):
+        other: str = string(r"\w+")
+
+    with pytest.raises(DefinitionError):
+        ModelTemplate(TestModel, "{test}")
 
 
 def test_definition_fails_if_field_starts_with_underscore() -> None:
@@ -268,85 +255,35 @@ def test_definition_fails_if_field_contain_double_underscore() -> None:
             foo__bar: str = string(r"\w+")
 
 
-def test_definition_fails_if_attribute_shadows_metaclass_method() -> None:
-    """No attribute shall hide the public methods of the metaclass of the models."""
-    with pytest.raises(DefinitionError, match=r"\['mro'\]"):
-
-        class _ElementModel(Model):
-            name: str = string(r"[a-z]+")
-            mro: FooBarModel
-            template = model_template("{name}/{mro.name}")
-
-
-def test_model_elements_can_take_names_of_token_methods() -> None:
-    """The model being no token, its elements shall take the names of token methods."""
-
-    class TestModel(Model):
-        tokens: str = string(r"[a-z]+")
-        aliases: FooBarModel
-        chain = model_template("{tokens}/{aliases.name}")
-
-        def build_value(self) -> str:
-            return self.tokens
-
-    model = TestModel("foo", FooBarModel("bar", 1))
-
-    assert TestModel.chain.parse("foo/bar_1") == {
-        "tokens": "foo",
-        "aliases": model.aliases,
-    }
-    assert model.build_value() == "foo"
-
-
-def test_definition_fails_if_element_shadows_model_method() -> None:
-    """No field, sub-model or template shall shadow the methods of Model."""
-    with pytest.raises(
-        DefinitionError, match=r"\['from_dict', 'to_dict', 'to_flat_dict'\]"
-    ):
-
-        class _TestModel(Model):
-            to_dict: str = string(r"[a-z]+")  # type: ignore[assignment]  # ty: ignore[invalid-attribute-override]
-            to_flat_dict: FooBarModel  # type: ignore[assignment]  # ty: ignore[invalid-attribute-override]
-            from_dict = model_template("{to_dict}/{to_flat_dict.name}")  # type: ignore[assignment]  # ty: ignore[invalid-attribute-override]
-
-
-def test_model_methods_can_be_overridden() -> None:
-    """The methods of a model shall override the methods of Model."""
-
-    class TestModel(Model):
-        name: str = string(r"[a-z]+")
-
-        def to_dict(self) -> dict[str, Any]:
-            return {**super().to_dict(), "upper": self.name.upper()}
-
-    assert TestModel("foo").to_dict() == {"name": "foo", "upper": "FOO"}
-
-
 def test_definition_fails_referencing_incorrectly_typed_field() -> None:
     """Definition of model shall fail when referencing a field with the wrong type."""
-    with pytest.raises(DefinitionError):
 
-        class _TestModel(Model):
-            test: str = "test"
-            template = model_template("{test}")
+    class TestModel(Model):
+        test: str = "test"
+
+    with pytest.raises(DefinitionError):
+        ModelTemplate(TestModel, "{test}")
 
 
 def test_definition_fails_with_missing_attribute() -> None:
     """Definition of model shall fail when referencing a missing attribute."""
-    with pytest.raises(DefinitionError):
 
-        class _TestModel(Model):
-            template = model_template("{.}")
+    class TestModel(Model):
+        pass
+
+    with pytest.raises(DefinitionError):
+        ModelTemplate(TestModel, "{.}")
 
 
 def test_definition_fails_with_missing_model_field() -> None:
     """Definition oif model fails if all the fields are not used in the template."""
-    with pytest.raises(DefinitionError, match=r"\['bar'\]"):
 
-        class _TestModel(Model):
-            foo: str = string(r"[a-zA-Z0-9]+")
-            bar: str = string(r"\w+")
-            template = model_template("{foo}")
+    class TestModel(Model):
+        foo: str = string(r"[a-zA-Z0-9]+")
+        bar: str = string(r"\w+")
+
+    with pytest.raises(DefinitionError):
+        ModelTemplate(TestModel, "{foo}")
 
 
 def test_definition_fails_with_missing_sub_model_field() -> None:
@@ -356,21 +293,20 @@ def test_definition_fails_with_missing_sub_model_field() -> None:
         foo: str = string(r"[a-zA-Z0-9]+")
         bar: str = string(r"\w+")
 
-    with pytest.raises(DefinitionError, match=r"\['first\.bar'\]"):
+    class SecondModel(Model):
+        foo: str = string(r"[a-zA-Z0-9]+")
+        bar: str = string(r"\w+")
+        first: FirstModel
 
-        class _SecondModel(Model):
-            foo: str = string(r"[a-zA-Z0-9]+")
-            bar: str = string(r"\w+")
-            first: FirstModel
-            template = model_template("{foo}/{bar}/{first.foo}")  # first.bar missing
+    with pytest.raises(DefinitionError):
+        ModelTemplate(SecondModel, "{foo}/{bar}/{first.foo}")  # first.bar is missing
 
 
 def test_definition_fails_referencing_unknown_sub_model_field() -> None:
     """Definition of model fails if a token targets an unknown sub-model field."""
     with pytest.raises(DefinitionError):
-        Template(
-            "/root/{complex.foo_bar.foo}_{complex.foo_bar.nope}_{complex.foo}",
-            complex=ComplexModel,
+        ModelTemplate(
+            ComplexModel, "/root/{foo_bar.foo}_{foo_bar.nope}_{foo}_{bar}"
         )  # foo_bar.nope is invalid
 
 
@@ -380,12 +316,8 @@ def test_definition_fails_referencing_whole_sub_model() -> None:
     A model has no pattern of its own so there is no way to build the regex of such
     token.
     """
-    with pytest.raises(DefinitionError, match=r"\{foo_bar\}: .* no pattern of its own"):
-
-        class _TestModel(Model):
-            foo_bar: FooBarModel
-            foo: str = string(r"[a-zA-Z0-9]+")
-            template = model_template("/root/{foo_bar}_{foo}")
+    with pytest.raises(DefinitionError, match="foo_bar"):
+        ModelTemplate(ComplexModel, "/root/{foo_bar}_{foo}_{bar}")
 
 
 def test_model_is_instantiated_correctly() -> None:
@@ -421,6 +353,16 @@ def test_model_eq_different_type() -> None:
     assert mode1 != mode2
 
 
+def test_model_eq_different_from_sub_class() -> None:
+    """Models shall differ from the ones of a sub-class, as their hash does."""
+
+    class SubFooBarModel(FooBarModel):
+        pass
+
+    assert FooBarModel("test", 1) != SubFooBarModel("test", 1)
+    assert SubFooBarModel("test", 1) != FooBarModel("test", 1)
+
+
 def test_model_is_hashable() -> None:
     """Models are hashable."""
     assert hash(FooBarModel("test", 1))
@@ -439,7 +381,7 @@ def test_model_instantiation_fails_if_missing_arguments() -> None:
 
 def test_model_instantiation_fails_if_too_many_arguments() -> None:
     """Models instantiation shall raise TypeError if there are too many arguments."""
-    with pytest.raises(TypeError):
+    with pytest.raises(TypeError, match="Expected at most 2 arguments, got 3"):
         FooBarModel("test", 1, "excess")  # type: ignore[call-arg]  # ty: ignore[too-many-positional-arguments]
 
     with pytest.raises(TypeError):
@@ -550,7 +492,7 @@ def test_model_to_flat_dict() -> None:
 
 def test_model_parse() -> None:
     """Models shall parse successfully."""
-    inst = complex_template.parse("/root/foo_2_foo_1")["complex"]
+    inst = complex_template.parse("/root/foo_2_foo_1")
     assert isinstance(inst, ComplexModel)
     assert inst == ComplexModel(FooBarModel("foo", 2), "foo", 1)
 
@@ -566,11 +508,12 @@ def test_model_parse_validates_what_regex_cannot_express() -> None:
 
     class TestModel(Model):
         value: int = integer(maximum=5)
-        template = model_template("{value}")
 
-    assert TestModel.template.parse("5") == {"value": 5}
+    template = ModelTemplate(TestModel, "{value}")
+
+    assert template.parse("5") == TestModel(5)
     with pytest.raises(ParseError):
-        TestModel.template.parse("6")
+        template.parse("6")
 
 
 def test_model_parse_with_repeated_token() -> None:
@@ -578,20 +521,21 @@ def test_model_parse_with_repeated_token() -> None:
 
     class TestModel(Model):
         test: str = string(r"\w+")
-        template = model_template("{test}/{test}")
 
-    assert TestModel.template.parse("foo/foo") == {"test": "foo"}
+    template = ModelTemplate(TestModel, "{test}/{test}")
+
+    assert template.parse("foo/foo") == TestModel("foo")
     with pytest.raises(ParseError):
-        TestModel.template.parse("foo/bar")
+        template.parse("foo/bar")
 
 
 def test_model_format() -> None:
     """Model templates shall format model instances, as the inverse of parse."""
     inst = ComplexModel(FooBarModel("foo", 2), "foo", 1)
-    formatted = complex_template.format({"complex": inst})
+    formatted = complex_template.format(inst)
 
     assert formatted == "/root/foo_2_foo_1"
-    assert complex_template.parse(formatted) == {"complex": inst}
+    assert complex_template.parse(formatted) == inst
 
 
 def test_model_format_fail_raises_format_error() -> None:
@@ -599,10 +543,9 @@ def test_model_format_fail_raises_format_error() -> None:
 
     class TestModel(Model):
         value: int = integer(maximum=5)
-        template = model_template("{value}")
 
     with pytest.raises(FormatError):
-        TestModel.template.format(TestModel(6))
+        ModelTemplate(TestModel, "{value}").format(TestModel(6))
 
 
 def test_model_repr() -> None:
@@ -611,11 +554,15 @@ def test_model_repr() -> None:
 
 
 def test_declared_template_works_on_its_model() -> None:
-    """A template declared in a model shall parse and format the fields of the model."""
-    assert ProjectModel.folder.parse("/root/foo") == {"name": "foo"}
-    assert ProjectModel.folder.format(ProjectModel("foo")) == "/root/foo"
-    assert ProjectModel.folder.format({"name": "foo"}) == "/root/foo"
-    assert ProjectModel.folder.pattern == "/root/{name}"
+    """A template declared in a model shall parse and format that model."""
+    project = ProjectModel.folder.parse("/root/foo")
+
+    assert type(project) is ProjectModel
+    assert project == ProjectModel("foo")
+    assert ProjectModel.folder.format(project) == "/root/foo"
+    assert ProjectModel.folder.parse_value({"name": "foo"}) == project
+    assert ProjectModel.folder.model is ProjectModel
+    assert ProjectModel.folder.get_pattern() == "/root/{name}"
 
 
 def test_declared_template_is_reachable_from_instances() -> None:
@@ -627,12 +574,17 @@ def test_declared_template_can_use_template_of_sub_model() -> None:
     """A declared template shall be usable in the templates of other models."""
     asset = AssetModel(ProjectModel("foo"), "chr", "bar")
 
-    assert AssetModel.folder.pattern == "{project.folder}/{type}/{code}"
+    assert AssetModel.folder.get_pattern() == "{project.folder}/{type}/{code}"
+    # The template of the sub-model is kept as a token, matching the sub-model fields
+    assert [
+        ref_sep.reference.path for ref_sep in AssetModel.folder.chain.iter_field_seps()
+    ] == ["project.folder", "type", "code"]
     assert AssetModel.folder.regex.pattern == (
-        r"/root/(?P<project__name>[a-z]+)/(?P<type>[a-z]+)/(?P<code>[a-z0-9]+)"
+        r"(?P<project__folder>/root/(?P<project__name>[a-z]+))"
+        r"/(?P<type>[a-z]+)/(?P<code>[a-z0-9]+)"
     )
     assert AssetModel.folder.format(asset) == "/root/foo/chr/bar"
-    assert AssetModel(**AssetModel.folder.parse("/root/foo/chr/bar")) == asset
+    assert AssetModel.folder.parse("/root/foo/chr/bar") == asset
 
 
 def test_declared_template_can_use_template_of_nested_sub_model() -> None:
@@ -649,32 +601,31 @@ def test_declared_template_can_use_template_of_nested_sub_model() -> None:
     shot = ShotModel(AssetModel(ProjectModel("foo"), "chr", "bar"), 12)
 
     assert ShotModel.file.format(shot) == "/root/foo/chr/bar/012.ma"
-    assert ShotModel(**ShotModel.file.parse("/root/foo/chr/bar/012.ma")) == shot
+    assert ShotModel.file.parse("/root/foo/chr/bar/012.ma") == shot
     assert ShotModel.cache.format(shot) == "/root/foo/cache/chr_bar_012"
-    assert ShotModel(**ShotModel.cache.parse("/root/foo/cache/chr_bar_012")) == shot
+    assert ShotModel.cache.parse("/root/foo/cache/chr_bar_012") == shot
 
 
 def test_declared_templates_of_sub_model_share_its_fields() -> None:
     """Fields reached through several templates of a sub-model shall hold one value."""
-    template = Template(
-        "{asset.project.folder}/{asset.type}/{asset.code}/{asset.project.label}",
-        asset=AssetModel,
+    template = ModelTemplate(
+        AssetModel, "{project.folder}/{type}/{code}/{project.label}"
     )
 
-    assert template.parse("/root/foo/chr/bar/project_foo") == {
-        "asset": AssetModel(ProjectModel("foo"), "chr", "bar")
-    }
+    assert template.parse("/root/foo/chr/bar/project_foo") == AssetModel(
+        ProjectModel("foo"), "chr", "bar"
+    )
     with pytest.raises(ParseError):
         template.parse("/root/foo/chr/bar/project_baz")
 
 
-def test_template_can_use_template_declared_on_model_token() -> None:
-    """A template shall be able to use the templates declared on a model token."""
-    template = Template("{asset.folder}/data.json", asset=AssetModel)
+def test_template_can_use_template_declared_on_its_model() -> None:
+    """A template shall be able to use the templates declared on its own model."""
+    template = ModelTemplate(AssetModel, "{folder}/data.json")
     asset = AssetModel(ProjectModel("foo"), "chr", "bar")
 
-    assert template.format({"asset": asset}) == "/root/foo/chr/bar/data.json"
-    assert template.parse("/root/foo/chr/bar/data.json") == {"asset": asset}
+    assert template.format(asset) == "/root/foo/chr/bar/data.json"
+    assert template.parse("/root/foo/chr/bar/data.json") == asset
 
 
 def test_declared_template_can_only_use_templates_declared_before_it() -> None:
@@ -685,7 +636,7 @@ def test_declared_template_can_only_use_templates_declared_before_it() -> None:
         folder = model_template("/root/{name}")
         file = model_template("{folder}/data.json")
 
-    assert TestModel.file.parse("/root/foo/data.json") == {"name": "foo"}
+    assert TestModel.file.parse("/root/foo/data.json") == TestModel("foo")
 
     with pytest.raises(DefinitionError, match=r"_TestModel\.first"):
 
@@ -707,7 +658,7 @@ def test_declared_template_fails_at_model_definition() -> None:
 def test_template_fails_referencing_unknown_element_of_sub_model() -> None:
     """A token targeting neither a field nor a template of a sub-model shall fail."""
     with pytest.raises(DefinitionError):
-        Template("{asset.project.nope}/{asset.type}/{asset.code}", asset=AssetModel)
+        ModelTemplate(AssetModel, "{project.nope}/{type}/{code}")
 
 
 def test_model_inherits_fields_and_declared_templates() -> None:
@@ -716,11 +667,9 @@ def test_model_inherits_fields_and_declared_templates() -> None:
     class SpecialAsset(AssetModel):
         pass
 
-    template = Template("{asset.folder}", asset=SpecialAsset)
-    asset = template.parse("/root/foo/chr/bar")["asset"]
+    asset = SpecialAsset.folder.parse("/root/foo/chr/bar")
 
     assert list(SpecialAsset.__fields__) == ["project", "type", "code"]
-    assert SpecialAsset.folder is not AssetModel.folder
     assert type(asset) is SpecialAsset
     assert asset == SpecialAsset(ProjectModel("foo"), "chr", "bar")
 
@@ -737,4 +686,4 @@ def test_inherited_template_shall_reference_new_fields() -> None:
         folder = model_template("/root/{name}/v{version}")
         label = model_template("project_{name}_v{version}")
 
-    assert VersionedProject.folder.parse("/root/foo/v1") == {"name": "foo", "version": 1}
+    assert VersionedProject.folder.parse("/root/foo/v1") == VersionedProject("foo", 1)

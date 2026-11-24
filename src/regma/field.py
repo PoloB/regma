@@ -5,12 +5,13 @@ from __future__ import annotations
 import abc
 import re
 from typing import Any
+from typing import Generic
 from typing import TypeVar
 
 from typing_extensions import override
 
+from regma.core import Node
 from regma.core import Strictness
-from regma.core import Token
 from regma.error import DefinitionError
 from regma.error import FormatError
 from regma.error import ParseError
@@ -19,8 +20,11 @@ from regma.error import ValidationError
 T_field = TypeVar("T_field", bound=Any)
 
 
-class AbstractField(Token[T_field]):
-    """Abstract base for all atomic fields, which templates can use as tokens."""
+class AbstractField(Node[T_field, str]):
+    """Abstract base for all atomic fields.
+
+    A field is also a node, so that templates can use it as a token.
+    """
 
     def __init__(self, strictness: Strictness = Strictness.ALL) -> None:
         """Initialize the field."""
@@ -32,6 +36,15 @@ class AbstractField(Token[T_field]):
     def strictness(self) -> Strictness:
         """Return the strictness of the field."""
         return self._strictness
+
+    @override
+    @abc.abstractmethod
+    def to_regex(self) -> str:
+        """Return the regex for this field."""
+
+    @override
+    def to_chain(self) -> None:
+        return None
 
     @abc.abstractmethod
     def get_supported_types(self) -> tuple[type[T_field]]:
@@ -78,6 +91,52 @@ class AbstractField(Token[T_field]):
             return self._format_value(value)
         except Exception as e:
             raise FormatError from e
+
+
+class BoundField(Node[T_field, str], Generic[T_field]):
+    """A field bound to a template model through an attribute."""
+
+    def __init__(self, field_name: str, field: AbstractField[T_field]) -> None:
+        """Initialize the bound field.
+
+        The field name is the name of the attribute the field is bound to.
+
+        For example, in the following template model:
+
+        class ExampleModel(TemplateModel):
+            __template__ = "{test}"
+            test: str = StrField(".+")
+
+        The field name is 'test' and the field is StrField(".+")
+        """
+        self._field_name = field_name
+        self._field = field
+
+    @property
+    def field_name(self) -> str:
+        """Return the name of the bound field."""
+        return self._field_name
+
+    @property
+    def field(self) -> AbstractField[T_field]:
+        """Return the bound field."""
+        return self._field
+
+    @override
+    def to_regex(self) -> str:
+        return self._field.to_regex()
+
+    @override
+    def format_value(self, value: T_field) -> str:
+        return self._field.format_value(value)
+
+    @override
+    def parse_value(self, raw: str) -> T_field:
+        return self._field.parse_value(raw)
+
+    @override
+    def to_chain(self) -> None:
+        return None
 
 
 class PatternField(AbstractField[T_field], abc.ABC):

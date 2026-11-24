@@ -1,9 +1,8 @@
-"""Define the chain structure responsible for storing a structured pattern."""
+"""Define the chain structure responsible for storing templates."""
 
 from __future__ import annotations
 
 import abc
-import enum
 import re
 from typing import TYPE_CHECKING
 from typing import Any
@@ -12,91 +11,52 @@ from typing import TypeVar
 
 from typing_extensions import override
 
+from regma.core import AnyNode
+from regma.core import Delimiter
+from regma.core import Node
 from regma.error import DefinitionError
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
-    from collections.abc import Mapping
-
-    from regma.core import Token
-
-
-class Delimiter(enum.Enum):
-    """Field delimiter styles for string templates.
-
-    Examples:
-    CURLY  →  {asset_source.type}/{asset_source}
-    ANGLE  →  <asset_source.type>/<asset_source>
-    SQUARE →  [asset_source.type]/[asset_source]
-    """
-
-    CURLY = ("{", "}")
-    ANGLE = ("<", ">")
-    SQUARE = ("[", "]")
-
-    @property
-    def token_open(self) -> str:
-        """Return the open field of the delimiter."""
-        return self.value[0]
-
-    @property
-    def token_close(self) -> str:
-        """Return the close field of the delimiter."""
-        return self.value[1]
-
-    def token_re(self) -> re.Pattern[str]:
-        """Compile and return the regex that matches one field placeholder."""
-        o = re.escape(self.token_open)
-        c = re.escape(self.token_close)
-        ident = rf"[^{o}{c}]*"
-        return re.compile(rf"{o}({ident}(?:\.{ident})*){c}")
 
 
 class Reference:
-    """A referenced token in a template construction."""
+    """A referenced element in a chain construction."""
 
-    def __init__(self, attribute_name: str, target: Token[Any]) -> None:
-        """Initialize the reference to the given token, reached by the dotted name."""
-        self.__name = attribute_name
+    def __init__(self, path: str, target: AnyNode) -> None:
+        """Initialize Reference object."""
+        self._path = path
         self._target = target
-        # The dotted name reaches the token through the names of the tokens holding it
-        *self._holder_names, self._target_name = attribute_name.split(".")
 
     @property
-    def name(self) -> str:
-        """Return the dotted name of the referenced token."""
-        return self.__name
+    def path(self) -> str:
+        """Return the path of the reference.
+
+        It is the dotted path written in the pattern, starting with the name of a token
+        given to the template construction.
+        """
+        return self._path
 
     @property
-    def target(self) -> Token[Any]:
-        """Return the referenced token."""
+    def target(self) -> AnyNode:
+        """Return the referenced node.
+
+        It is the field or the template which the path reaches from the tokens given to
+        the template construction.
+        """
         return self._target
 
     def to_regex(self) -> str:
-        """Return the regex of the referenced token.
+        """Return the reference as a regex."""
+        return self._target.to_regex()
 
-        Raises:
-            DefinitionError: the token cannot be matched as a whole.
+    def format(self, value: object, owner: AnyNode) -> str:
+        """Return the formatted value for the reference.
+
+        The value is the one of the owner of the reference, the node which its path
+        starts from, such as the template whose chain holds the reference.
         """
-        try:
-            return self._target.to_regex()
-        except DefinitionError as e:
-            msg = f"Token {{{self.__name}}}: {e}"
-            raise DefinitionError(msg) from e
-
-    def format(self, value: object, holder: Token[Any]) -> str:
-        """Return the formatted value of the referenced token.
-
-        The value is the one of the holder, the token holding the token which the
-        dotted name starts with, such as the template whose chain holds the reference.
-        """
-        ref_value: Any = value
-        for attr in self._holder_names:
-            ref_value = holder.get_value(ref_value, attr)
-            holder = holder.tokens[attr]
-
-        ref_value = holder.get_value(ref_value, self._target_name)
-        return self._target.format_value(ref_value)
+        return self._target.format_value(owner.get_value(value, self._path))
 
 
 class RefSep:
@@ -139,7 +99,7 @@ class RegexBuilder(ChainVisitor[str]):
 
     def __init__(self) -> None:
         """Initialize the default regex builder."""
-        self._seen_reference_names: set[str] = set()
+        self._seen_group_names: set[str] = set()
         self._regexes: list[str] = []
 
     @override
@@ -148,64 +108,64 @@ class RegexBuilder(ChainVisitor[str]):
         regexes = [re.escape(chain.start_prefix)]
         for ref_sep in chain.iter_field_seps():
             reference = ref_sep.reference
-            reference_name = reference.name.replace(".", "__")
-            if reference_name in self._seen_reference_names:
-                regexes.append(f"(?P={reference_name})")
+            group_name = reference.path.replace(".", "__")
+            if group_name in self._seen_group_names:
+                regexes.append(f"(?P={group_name})")
                 regexes.append(re.escape(ref_sep.suffix))
                 continue
 
-            self._seen_reference_names.add(reference_name)
-            sub_chain = reference.target.chain
+            self._seen_group_names.add(group_name)
+            sub_chain = reference.target.get_sub_chain(reference.path)
 
             sub_regex = (
-                self.walk(sub_chain.through_name(reference.name))
-                if sub_chain is not None
-                else reference.to_regex()
+                self.walk(sub_chain) if sub_chain is not None else reference.to_regex()
             )
-            regexes.append(rf"(?P<{reference_name}>{sub_regex})")
+            regexes.append(rf"(?P<{group_name}>{sub_regex})")
             regexes.append(re.escape(ref_sep.suffix))
 
         return "".join(regexes)
 
 
-def _reach_chain(tokens: Mapping[str, Token[Any]], token_name: str) -> Chain:
-    """Return the chain standing for the dotted token reached from the given tokens."""
-    if token_name.startswith("_") or token_name.endswith("_") or "__" in token_name:
+def _get_reference(tokens: dict[str, AnyNode], path: str) -> Reference:
+    """Return the reference of the node which the given path reaches from the tokens.
+
+    The tokens hold nodes by path, such as the fields and templates of a model, and the
+    other paths go through a token holding nodes, such as a template.
+    """
+    if path.startswith("_") or path.endswith("_") or "__" in path:
         msg = (
-            f"Token {token_name} start or end with underscore or contains a "
-            f"double underscore"
+            f"Token {path} start or end with underscore or contains a double underscore"
         )
         raise DefinitionError(msg)
 
-    attributes = token_name.split(".")
-    if "" in attributes:
-        message = f"Invalid token {token_name!r}"
+    if "" in path.split("."):
+        message = f"Invalid token {path!r}"
         raise DefinitionError(message)
 
-    # The dotted name reaches a token or an alias through the tokens holding it
-    *holder_names, name = attributes
-    aliases: Mapping[str, Token[Any]] = {}
-    for depth, attr in enumerate(holder_names, start=1):
-        holder = tokens.get(attr)
-        if holder is None:
-            path = ".".join(attributes[:depth])
-            msg = f"Invalid token {token_name!r}: {path!r} is not a token"
-            raise DefinitionError(msg)
+    if path in tokens:
+        return Reference(path, tokens[path])
 
-        tokens, aliases = holder.tokens, holder.aliases
+    token_name, _, sub_path = path.partition(".")
+    if token_name in tokens:
+        try:
+            node = tokens[token_name].get_node(sub_path)
+        except KeyError as e:
+            msg = f"Invalid token {path!r}: {token_name!r} has no {sub_path!r}"
+            raise DefinitionError(msg) from e
 
-    token = aliases.get(name)
-    if token is None:
-        token = tokens.get(name)
-    if token is None:
-        msg = f"Invalid token {token_name!r}: neither a token nor an alias"
+        return Reference(path, node)
+
+    # A path holding nodes without being one, such as a model, matches nothing itself
+    if any(other_path.startswith(f"{token_name}.") for other_path in tokens):
+        msg = f"Token {{{path}}} reaches no field or template"
         raise DefinitionError(msg)
 
-    return token.to_chain(token_name)
+    msg = f"No element {token_name!r} provided to template"
+    raise DefinitionError(msg)
 
 
 class Chain:
-    """Ordered sequence of references, each followed by its separator."""
+    """Ordered sequence of template nodes."""
 
     @classmethod
     def empty(cls) -> Chain:
@@ -213,14 +173,11 @@ class Chain:
         return cls("", [])
 
     @classmethod
-    def from_pattern(cls, pattern: str, /, **tokens: Token[Any]) -> Chain:
-        """Return the chain of the pattern using the given tokens.
-
-        A dotted token reaches a token or an alias through the tokens holding it, and
-        each token stands for the chain of its own in the pattern.
+    def from_pattern(cls, pattern: str, /, **kwargs: AnyNode) -> Chain:
+        """Return a chain constructed from the given pattern.
 
         Raises:
-            DefinitionError: a token of the pattern is invalid or reaches nothing.
+            DefinitionError: the chain is not constructed properly.
         """
         token_re = Delimiter.CURLY.token_re()
         chain = Chain.empty()
@@ -228,8 +185,11 @@ class Chain:
 
         for m in token_re.finditer(pattern):
             start, end = m.span()
+            path: str = m.group(1)
             chain.append_separator(pattern[cursor:start])
-            chain.append_chain(_reach_chain(tokens, m.group(1)))
+
+            reference = _get_reference(kwargs, path)
+            chain.append_reference(reference)
             cursor = end
 
         chain.append_separator(pattern[cursor:])
@@ -240,13 +200,12 @@ class Chain:
         self._prefix = start_separator
         self._ref_seps = field_seps
 
-    def through_name(self, attribute_name: str) -> Chain:
-        """Return a new chain where all the references go through the given attribute."""
+    def through_path(self, path: str) -> Chain:
+        """Return a new chain where all the references go through the given path."""
         new_ref_seps: list[RefSep] = []
         for field_sep in self._ref_seps:
             new_ref = Reference(
-                f"{attribute_name}.{field_sep.reference.name}",
-                field_sep.reference.target,
+                f"{path}.{field_sep.reference.path}", field_sep.reference.target
             )
             new_ref_seps.append(RefSep(new_ref, field_sep.suffix))
 
@@ -256,19 +215,8 @@ class Chain:
         """Append the given reference to the chain."""
         self._ref_seps.append(RefSep(reference, ""))
 
-    def append_chain(self, chain: Chain) -> None:
-        """Append the separators and references of the given chain to the chain."""
-        self.append_separator(chain.start_prefix)
-        for ref_sep in chain.iter_field_seps():
-            self.append_reference(ref_sep.reference)
-            self.append_separator(ref_sep.suffix)
-
     def append_separator(self, separator: str) -> None:
         """Add the string to the end of the chain."""
-        # Adjacent tokens and spliced chains add empty separators, changing nothing
-        if not separator:
-            return
-
         if not self._ref_seps:
             self._prefix = self._prefix + separator
         else:
@@ -283,19 +231,65 @@ class Chain:
         return self._prefix
 
     def iter_field_seps(self) -> Iterator[RefSep]:
-        """Return the references in order, each followed by its separator."""
+        """Return the ordered sequence of template nodes."""
         yield from self._ref_seps
+
+    def get_node(self, path: str) -> AnyNode:
+        """Return the node referenced with the given path, or reached through one.
+
+        Raises:
+            KeyError: no node is reached by the path.
+        """
+        for ref_sep in self._ref_seps:
+            if ref_sep.reference.path == path:
+                return ref_sep.reference.target
+
+        # The other paths go through the node referenced with their first name
+        token_name, _, sub_path = path.partition(".")
+        if not sub_path:
+            raise KeyError(path)
+
+        return self.get_node(token_name).get_node(sub_path)
 
     def to_regex(self) -> str:
         """Return the regex associated to the chain."""
         return RegexBuilder().walk(self)
 
-    def format(self, value: object, holder: Token[Any]) -> str:
+    def format(self, value: object, owner: AnyNode) -> str:
         """Return the formatted string of this chain.
 
-        The value is the one of the holder, the token holding the tokens which the
-        references start with, such as the template of the chain.
+        The value is the one of the owner of the chain, the node which the paths of its
+        references start from.
         """
         return self._prefix + "".join(
-            f"{n.reference.format(value, holder)}{n.suffix}" for n in self._ref_seps
+            f"{n.reference.format(value, owner)}{n.suffix}" for n in self._ref_seps
         )
+
+
+class ChainCompound(Node[object, dict[str, Any]]):
+    """A reusable chain as a node to construct nested chains."""
+
+    def __init__(self, chain: Chain) -> None:
+        """Initialize the chain compound node."""
+        self._chain = chain
+        self._regex = self._chain.to_regex()
+
+    @override
+    def to_regex(self) -> str:
+        return self._regex
+
+    @override
+    def to_chain(self) -> Chain | None:
+        return self._chain
+
+    @override
+    def format_value(self, value: object) -> str:
+        return self._chain.format(value, self)
+
+    @override
+    def parse_value(self, raw: dict[str, Any]) -> object:
+        return raw
+
+    @override
+    def get_node(self, path: str) -> AnyNode:
+        return self._chain.get_node(path)

@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+import re
 from typing import Any
 from typing import ClassVar
+from typing import TypeVar
 from typing import Union
 from typing import cast
 
@@ -13,21 +14,22 @@ from typing_extensions import dataclass_transform
 from typing_extensions import get_type_hints
 from typing_extensions import override
 
-from regma.core import ChainAlias
-from regma.core import Compound
+from regma.chain import Chain
 from regma.error import DefinitionError
 from regma.field import AbstractField
+from regma.field import BoundField
 from regma.field import choice
 from regma.field import custom_field
 from regma.field import integer
 from regma.field import string
-from regma.template import Template
+from regma.template import AbstractTemplate
+from regma.template import _check_missing_fields
+from regma.template import _get_model_value
+from regma.template import _iter_model_nodes
+from regma.template import _match_groups
 from regma.template import _nest_dict
 
-if TYPE_CHECKING:
-    from collections.abc import Mapping
-
-    from regma.core import Token
+T_mod = TypeVar("T_mod", bound="Model")
 
 
 def _validate_field_name(model_cls: ModelMeta) -> None:
@@ -54,107 +56,20 @@ def _validate_field_name(model_cls: ModelMeta) -> None:
             raise DefinitionError(msg)
 
 
-def _validate_shadowing(model_cls: ModelMeta) -> None:
-    """Raise DefinitionError if an attribute of the model shadows a model method.
-
-    Any attribute of a model hides the public methods of its metaclass, so none can take
-    their names. The fields, sub-models and templates cannot take the names of the
-    methods of Model either, which methods can still override.
-    """
-    meta_methods = {attr for attr in dir(type(model_cls)) if not attr.startswith("_")}
-    model_methods = {attr for attr in dir(Model) if not attr.startswith("_")}
-    # The annotations declare the fields and sub-models, even the ones without value
-    elements = {*get_type_hints(model_cls), *_get_declared_templates(model_cls)}
-    shadowing = sorted(
-        (meta_methods & {*dir(model_cls), *elements}) | (model_methods & elements)
-    )
-    if shadowing:
-        msg = (
-            f"{model_cls.__name__}: attributes {shadowing} shadow methods of the models"
-        )
-        raise DefinitionError(msg)
-
-
-def _get_declared_templates(model_cls: ModelMeta) -> dict[str, ModelTemplateDescriptor]:
-    """Return the templates declared on the given model or its bases, in order."""
-    return {
-        attr: value
-        for base in reversed(model_cls.__mro__)
-        for attr, value in vars(base).items()
-        if isinstance(value, ModelTemplateDescriptor)
-    }
-
-
-class ModelToken(Compound["Model"]):
-    """The token of a model, whose value is an instance of the model.
-
-    Dotted tokens reach the fields and the sub-models of the model, and its declared
-    templates, which are aliases standing for its fields. A model has no pattern of its
-    own, so it cannot be used as a whole.
-    """
-
-    def __init__(self, model_cls: type[Model]) -> None:
-        """Initialize the token of the given model, from its fields and sub-models."""
-        self._model = model_cls
-        self._tokens = {
-            name: element.__token__ for name, element in model_cls.__fields__.items()
-        }
-        self._aliases: dict[str, Token[Model]] = {}
-
-    @property
-    @override
-    def tokens(self) -> Mapping[str, Token[Any]]:
-        """Return the tokens of the fields and the sub-models, by name."""
-        return self._tokens
-
-    @property
-    @override
-    def aliases(self) -> Mapping[str, Token[Any]]:
-        """Return the aliases of the declared templates, by name."""
-        return self._aliases
-
-    @override
-    def build_value(self, values: dict[str, Any]) -> Model:
-        return self._model(**values)
-
-    def declare(self, name: str, pattern: str) -> Template:
-        """Return the template declared on the model under the given name.
-
-        The pattern uses the fields and the sub-models of the model, and the templates
-        declared before, the next templates using it as an alias.
-
-        Raises:
-            DefinitionError: the template is not valid, or does not reference all the
-                fields building the instances of the model.
-        """
-        template = Template(pattern, **self._tokens, **self._aliases)
-        missing = sorted(set(self._tokens) - set(template.tokens))
-        if missing:
-            msg = f"Template {pattern!r} does not reference fields {missing}"
-            raise DefinitionError(msg)
-
-        self._aliases[name] = ChainAlias(template.chain, self)
-        return template
-
-
 class ModelMeta(type):
     """Validates and wires up a Model subclass at definition time.
 
     1. Binds the fields and sub-models declared through annotations, including the
        ones inherited from base models.
-    2. Validates the field names, and that no attribute shadows a model method.
+    2. Validates the field names.
     3. Binds the templates declared with :func:`model_template` to the model.
-
-    A model is not a token itself: it provides its token through ``__token__``, so that
-    templates use the model as a token.
     """
 
     __field_names__: list[str]
-    __typed_fields__: dict[str, AbstractField[Any]]
-    __fields__: dict[str, AbstractField[Any] | type[Model]]
+    __typed_fields__: dict[str, BoundField[AbstractField[Any]]]
+    __fields__: dict[str, BoundField[AbstractField[Any]] | type[Model]]
     __model_refs__: dict[str, type[Model]]
-    __templates__: dict[str, Template]
-    __token__: ModelToken
+    __templates__: dict[str, ModelTemplate[Any]]
 
     def __new__(
         mcs,
@@ -163,47 +78,59 @@ class ModelMeta(type):
         namespace: dict[str, Any],
         **_kwargs: Any,  # noqa: ANN401
     ) -> ModelMeta:
-        """Build the template model internals (fields, sub-models and templates)."""
+        """Build the template model internals (fields -> bound fields, chain, regex)."""
         cls: ModelMeta = super().__new__(mcs, name, bases, namespace)
 
         # Skip the bare Model base itself
         if name == "Model":
             return cls
 
-        __typed_fields: dict[str, AbstractField[Any]] = {}
+        # Create bounded field objects
+        __bound_fields: dict[str, BoundField[Any]] = {}
         __model_refs: dict[str, type[Model]] = {}
-        __fields: dict[str, AbstractField[Any] | type[Model]] = {}
+        __fields: dict[str, BoundField[AbstractField[Any]] | type[Model]] = {}
 
         # First evaluate the model field references by checking annotations
         for attr, hint in get_type_hints(cls).items():
             if not isinstance(hint, type):
                 continue
 
-            # Fields inherited from a base model are found on the class
+            # Fields inherited from a base model are found already bound on the class
             attr_value = namespace.get(attr, getattr(cls, attr, None))
+            if isinstance(attr_value, BoundField):
+                attr_value = attr_value.field
+
             if issubclass(hint, Model) and attr_value in (None, hint):
                 setattr(cls, attr, hint)
                 __model_refs[attr] = hint
                 __fields[attr] = hint
 
             elif isinstance(attr_value, AbstractField):
-                __typed_fields[attr] = attr_value
-                __fields[attr] = attr_value
+                new_field = BoundField(attr, attr_value)
+                setattr(cls, attr, new_field)
+                __bound_fields[attr] = BoundField(attr, attr_value)
+                __fields[attr] = new_field
 
         cls.__fields__ = __fields
-        cls.__typed_fields__ = __typed_fields
+        cls.__typed_fields__ = __bound_fields
         cls.__model_refs__ = __model_refs
 
         _validate_field_name(cls)
-        _validate_shadowing(cls)
 
-        cls.__token__ = token = ModelToken(cast("type[Model]", cls))
-
-        # Bind the templates in declaration order
+        # Bind the templates declared on the model or its bases in declaration order, so
+        # that a template can use the ones declared before it
+        declarations = {
+            attr: value
+            for base in reversed(cls.__mro__)
+            for attr, value in vars(base).items()
+            if isinstance(value, ModelTemplateDescriptor)
+        }
         cls.__templates__ = {}
-        for attr, declaration in _get_declared_templates(cls).items():
+        for attr, declaration in declarations.items():
             try:
-                cls.__templates__[attr] = token.declare(attr, declaration.pattern)
+                cls.__templates__[attr] = ModelTemplate(
+                    cast("type[Model]", cls), declaration.pattern
+                )
             except DefinitionError as e:
                 msg = f"{name}.{attr}: {e}"
                 raise DefinitionError(msg) from e
@@ -220,62 +147,63 @@ def reference(model_cls: type[Model]) -> Any:  # noqa: ANN401
 class Model(metaclass=ModelMeta, fsm_validation=True):
     r"""Base class for all declarative template models.
 
-    Subclass to declare typed fields and the templates of the model, then use the model
-    as a token of other templates to convert its instances from and to a string:
+    Subclass to declare typed fields, then use a :class:`ModelTemplate` to convert
+    the model from and to a string:
 
     class Asset(Model):
         type: str = string("[a-zA-Z]+")
         code: str = string("\w+")
-        name = model_template("{type}_{code}")
 
-    template = Template("{asset.name}", asset=Asset)
+    template = ModelTemplate(Asset, "{type}_{code}")
 
     Parse:
 
-        template.parse("chr_toto")  # {"asset": Asset("chr", "toto")}
+        asset = template.parse("chr_toto")
+        asset.type   # "chr"
+        asset.code   # "toto"
 
     Format:
 
-        template.format({"asset": Asset("chr", "toto")})  # "chr_toto"
+        template.format(asset)   # "chr_toto"
     """
 
     __dataclass_transform__: ClassVar[dict[str, Any]]
-    __typed_fields__: ClassVar[dict[str, AbstractField[Any]]]
-    __fields__: ClassVar[dict[str, Union[AbstractField[Any], type[Model]]]]  # noqa: UP007 due to python 3.9 not supporting the | annotation
+    __typed_fields__: ClassVar[dict[str, BoundField[AbstractField[Any]]]]
+    __fields__: ClassVar[dict[str, Union[BoundField[AbstractField[Any]], type[Model]]]]  # noqa: UP007 due to python 3.9 not supporting the | annotation
     __model_refs__: ClassVar[dict[str, type[Model]]]
-    __templates__: ClassVar[dict[str, Template]]
-    __token__: ClassVar[ModelToken]
+    __templates__: ClassVar[dict[str, ModelTemplate[Any]]]
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:  # noqa: ANN401
         """Initialize the template model with given kwargs arguments."""
-        fields = list(self.__fields__)
+        field_names = list(self.__fields__)
 
-        if len(args) > len(fields):
-            msg = f"Expected {len(args)} arguments, got {len(fields)}"
+        if len(args) > len(field_names):
+            msg = f"Expected at most {len(field_names)} arguments, got {len(args)}"
             raise TypeError(msg)
 
         all_kwargs: dict[str, Any] = {}
 
         for i, value in enumerate(args):
-            name = fields[i]
-            all_kwargs[name] = value
+            field_name = field_names[i]
+            all_kwargs[field_name] = value
 
-        for name, value in kwargs.items():
-            if name in all_kwargs:
-                msg = f"Argument '{name}' provided more than once"
+        for field_name, value in kwargs.items():
+            if field_name in all_kwargs:
+                msg = f"Argument '{field_name}' provided more than once"
                 raise TypeError(msg)
-            all_kwargs[name] = value
+            all_kwargs[field_name] = value
 
-        for name in fields:
-            if name in all_kwargs:
-                setattr(self, name, all_kwargs[name])
+        for field_name in field_names:
+            if field_name in all_kwargs:
+                setattr(self, field_name, all_kwargs[field_name])
             else:
-                msg = f"Missing required field: '{name}'"
+                msg = f"Missing required field: '{field_name}'"
                 raise TypeError(msg)
 
     def __eq__(self, other: object) -> bool:
         """Return true if two models are equal (have the same values)."""
-        if not isinstance(other, type(self)):
+        # The instances of a sub-class differ from the ones of its base, as their hash
+        if type(other) is not type(self):
             return NotImplemented
         # All fields should be equals
         # Start with value fields to quicly eliminate two different objects
@@ -292,7 +220,8 @@ class Model(metaclass=ModelMeta, fsm_validation=True):
     def __repr__(self) -> str:
         """Return formatted representation of model."""
         kwargs_str = ", ".join(
-            [f"{name}={getattr(self, name)!r}" for name in self.__fields__]
+            f"{field_name}={getattr(self, field_name)!r}"
+            for field_name in self.__fields__
         )
         return f"{self.__class__.__name__}({kwargs_str})"
 
@@ -309,8 +238,18 @@ class Model(metaclass=ModelMeta, fsm_validation=True):
             ParseError: a value is not valid for its field.
             TypeError: a field has no value.
         """
-        # The values are parsed as when parsing a template
-        return cast("Self", cls.__token__.parse_value(data))
+        # The model reports the missing fields when instantiated
+        kwargs: dict[str, Any] = {
+            field_name: field.parse_value(data[field_name])
+            for field_name, field in cls.__typed_fields__.items()
+            if field_name in data
+        }
+        kwargs.update(
+            (field_name, model_cls.from_dict(data[field_name]))
+            for field_name, model_cls in cls.__model_refs__.items()
+            if field_name in data
+        )
+        return cls(**kwargs)
 
     @classmethod
     def from_flat_dict(cls, data: dict[str, Any]) -> Self:
@@ -333,9 +272,11 @@ class Model(metaclass=ModelMeta, fsm_validation=True):
         The dictionary is structured as expected by :meth:`from_dict`.
         """
         data: dict[str, Any] = {}
-        for name in self.__fields__:
-            value = getattr(self, name)
-            data[name] = value.to_dict() if name in self.__model_refs__ else value
+        for field_name in self.__fields__:
+            value = getattr(self, field_name)
+            data[field_name] = (
+                value.to_dict() if field_name in self.__model_refs__ else value
+            )
 
         return data
 
@@ -345,17 +286,93 @@ class Model(metaclass=ModelMeta, fsm_validation=True):
         The dictionary is structured as expected by :meth:`from_flat_dict`.
         """
         data: dict[str, Any] = {}
-        for name in self.__fields__:
-            value = getattr(self, name)
-            if name in self.__model_refs__:
+        for field_name in self.__fields__:
+            value = getattr(self, field_name)
+            if field_name in self.__model_refs__:
                 data.update(
-                    (f"{name}.{path}", sub_value)
+                    (f"{field_name}.{path}", sub_value)
                     for path, sub_value in value.to_flat_dict().items()
                 )
             else:
-                data[name] = value
+                data[field_name] = value
 
         return data
+
+
+class ModelTemplate(AbstractTemplate[T_mod]):
+    r"""A template working on the instances of a model.
+
+    The tokens of the pattern are the fields of the model, or the fields of its
+    sub-models through a dotted path. A token can also be a template declared with
+    :func:`model_template` on the model or its sub-models, matching its own pattern
+    whose fields are the ones of the model declaring it. All the fields shall be
+    referenced so that parsing can rebuild the model:
+
+    class Asset(Model):
+        type: str = string("[a-zA-Z]+")
+        code: str = string("\w+")
+
+    class AssetFile(Model):
+        asset: Asset
+        version: int = integer()
+
+    template = ModelTemplate(AssetFile, "/{asset.type}/{asset.code}_{version}")
+
+    A model template is not a token of other templates. They reach it through its model
+    instead, and it stands for that model: its references go through the path of the
+    model, and its value is the instance of the model.
+    """
+
+    def __init__(self, model_cls: type[T_mod], pattern: str) -> None:
+        """Initialize the template from the fields and declared templates of the model.
+
+        Raises:
+            DefinitionError: a token is not a model field or declared template, or a
+                field has no token.
+        """
+        self._model = model_cls
+        self._pattern = pattern
+        self._chain = Chain.from_pattern(
+            pattern, **dict(_iter_model_nodes(model_cls, ""))
+        )
+        self._regex = re.compile(self._chain.to_regex())
+        # The model builds the whole value of the template
+        _check_missing_fields(self, {"": model_cls})
+
+    @property
+    def model(self) -> type[T_mod]:
+        """Return the model object of this template."""
+        return self._model
+
+    @override
+    def get_pattern(self) -> str:
+        return self._pattern
+
+    @override
+    def to_regex(self) -> str:
+        return self._regex.pattern
+
+    @override
+    def to_chain(self) -> Chain:
+        return self._chain
+
+    @override
+    def parse(self, raw: str) -> T_mod:
+        return self._model.from_dict(_match_groups(self._regex, raw))
+
+    @override
+    def parse_value(self, raw: dict[str, Any]) -> T_mod:
+        return self._model.from_dict(raw)
+
+    @override
+    def get_sub_chain(self, path: str) -> Chain:
+        # A model template stands for its model, whose path its own path extends
+        model_path = path.rpartition(".")[0]
+        return self._chain.through_path(model_path) if model_path else self._chain
+
+    @override
+    def get_value(self, value: T_mod, path: str) -> object:
+        return _get_model_value(value, path)
 
 
 class ModelTemplateDescriptor:
@@ -364,7 +381,7 @@ class ModelTemplateDescriptor:
     def __init__(self, pattern: str) -> None:
         """Initialize the declaration with the pattern of the template."""
         self._pattern = pattern
-        self._name = ""
+        self._template_name = ""
 
     @property
     def pattern(self) -> str:
@@ -373,20 +390,18 @@ class ModelTemplateDescriptor:
 
     def __set_name__(self, owner: type[Model], name: str) -> None:
         """Keep the attribute name, the model metaclass binds the template."""
-        self._name = name
+        self._template_name = name
 
-    def __get__(self, instance: object, owner: type[Model]) -> Template:
+    def __get__(self, instance: object, owner: type[T_mod]) -> ModelTemplate[T_mod]:
         """Return the template bound to the model it is accessed from."""
-        return owner.__templates__[self._name]
+        return owner.__templates__[self._template_name]
 
 
 def model_template(pattern: str) -> ModelTemplateDescriptor:
     """Declare a template in the body of the model it works on.
 
-    The tokens of the template are the fields of the model, and the pattern shall use
-    all of them. The template is reached from the model or its instances. Other
-    templates can use it through its name, prefixed by the path of the model declaring
-    it:
+    The template is reached from the model or its instances. Other templates can use
+    it through its name, prefixed by the path of the sub-model declaring it:
 
     class Project(Model):
         name: str = string("[a-z]+")
@@ -397,6 +412,6 @@ def model_template(pattern: str) -> ModelTemplateDescriptor:
         code: str = string("[a-z]+")
         folder = model_template("{project.folder}/{code}")
 
-    Asset.folder.parse("/root/foo/bar")  # {"project": Project("foo"), "code": "bar"}
+    Asset.folder.parse("/root/foo/bar")  # Asset(Project("foo"), "bar")
     """
     return ModelTemplateDescriptor(pattern)
