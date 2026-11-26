@@ -446,7 +446,7 @@ def validate_template_has_no_collision(
     fsm_builder: FsmBuilder, template: AbstractTemplate[Any]
 ) -> None:
     """Raise ValidityError if template has collision."""
-    collision = compute_collision(template.chain, fsm_builder)
+    collision = compute_collision(template.get_node().to_chain(), fsm_builder)
     if not collision.has_collision():
         return
 
@@ -473,7 +473,7 @@ def validate_template_has_no_empty_token(
 ) -> None:
     """Validate the template model."""
     empty_fields: list[Reference] = []
-    for field_sep in template.chain.iter_field_seps():
+    for field_sep in template.get_node().to_chain().iter_field_seps():
         field_fsm = fsm_builder.build_fsm(field_sep.reference.to_regex())
         if field_fsm.initial in field_fsm.finals:
             empty_fields.append(field_sep.reference)

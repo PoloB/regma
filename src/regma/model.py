@@ -15,19 +15,20 @@ from typing_extensions import get_type_hints
 from typing_extensions import override
 
 from regma.chain import Chain
+from regma.chain import _match_groups
+from regma.chain import _nest_dict
 from regma.error import DefinitionError
 from regma.field import AbstractField
-from regma.field import BoundField
+from regma.field import FieldNode
 from regma.field import choice
 from regma.field import custom_field
 from regma.field import integer
 from regma.field import string
 from regma.template import AbstractTemplate
+from regma.template import AbstractTemplateNode
 from regma.template import _check_missing_fields
 from regma.template import _get_model_value
 from regma.template import _iter_model_nodes
-from regma.template import _match_groups
-from regma.template import _nest_dict
 
 T_mod = TypeVar("T_mod", bound="Model")
 
@@ -66,8 +67,8 @@ class ModelMeta(type):
     """
 
     __field_names__: list[str]
-    __typed_fields__: dict[str, BoundField[AbstractField[Any]]]
-    __fields__: dict[str, BoundField[AbstractField[Any]] | type[Model]]
+    __typed_fields__: dict[str, FieldNode[AbstractField[Any]]]
+    __fields__: dict[str, FieldNode[AbstractField[Any]] | type[Model]]
     __model_refs__: dict[str, type[Model]]
     __templates__: dict[str, ModelTemplate[Any]]
 
@@ -86,30 +87,26 @@ class ModelMeta(type):
             return cls
 
         # Create bounded field objects
-        __bound_fields: dict[str, BoundField[Any]] = {}
+        __bound_fields: dict[str, FieldNode[Any]] = {}
         __model_refs: dict[str, type[Model]] = {}
-        __fields: dict[str, BoundField[AbstractField[Any]] | type[Model]] = {}
+        __fields: dict[str, FieldNode[AbstractField[Any]] | type[Model]] = {}
 
         # First evaluate the model field references by checking annotations
         for attr, hint in get_type_hints(cls).items():
             if not isinstance(hint, type):
                 continue
 
-            # Fields inherited from a base model are found already bound on the class
-            attr_value = namespace.get(attr, getattr(cls, attr, None))
-            if isinstance(attr_value, BoundField):
-                attr_value = attr_value.field
-
+            # The class keeps the declared fields, including the ones of its bases
+            attr_value = getattr(cls, attr, None)
             if issubclass(hint, Model) and attr_value in (None, hint):
                 setattr(cls, attr, hint)
                 __model_refs[attr] = hint
                 __fields[attr] = hint
 
             elif isinstance(attr_value, AbstractField):
-                new_field = BoundField(attr, attr_value)
-                setattr(cls, attr, new_field)
-                __bound_fields[attr] = BoundField(attr, attr_value)
-                __fields[attr] = new_field
+                bound_field = FieldNode(attr_value)
+                __bound_fields[attr] = bound_field
+                __fields[attr] = bound_field
 
         cls.__fields__ = __fields
         cls.__typed_fields__ = __bound_fields
@@ -168,8 +165,8 @@ class Model(metaclass=ModelMeta, fsm_validation=True):
     """
 
     __dataclass_transform__: ClassVar[dict[str, Any]]
-    __typed_fields__: ClassVar[dict[str, BoundField[AbstractField[Any]]]]
-    __fields__: ClassVar[dict[str, Union[BoundField[AbstractField[Any]], type[Model]]]]  # noqa: UP007 due to python 3.9 not supporting the | annotation
+    __typed_fields__: ClassVar[dict[str, FieldNode[AbstractField[Any]]]]
+    __fields__: ClassVar[dict[str, Union[FieldNode[AbstractField[Any]], type[Model]]]]  # noqa: UP007 due to python 3.9 not supporting the | annotation
     __model_refs__: ClassVar[dict[str, type[Model]]]
     __templates__: ClassVar[dict[str, ModelTemplate[Any]]]
 
@@ -240,7 +237,7 @@ class Model(metaclass=ModelMeta, fsm_validation=True):
         """
         # The model reports the missing fields when instantiated
         kwargs: dict[str, Any] = {
-            field_name: field.parse_value(data[field_name])
+            field_name: field.parse(data[field_name])
             for field_name, field in cls.__typed_fields__.items()
             if field_name in data
         }
@@ -299,36 +296,19 @@ class Model(metaclass=ModelMeta, fsm_validation=True):
         return data
 
 
-class ModelTemplate(AbstractTemplate[T_mod]):
-    r"""A template working on the instances of a model.
+class ModelTemplateNode(AbstractTemplateNode[T_mod]):
+    """The node of a template working on the instances of a model.
 
-    The tokens of the pattern are the fields of the model, or the fields of its
-    sub-models through a dotted path. A token can also be a template declared with
-    :func:`model_template` on the model or its sub-models, matching its own pattern
-    whose fields are the ones of the model declaring it. All the fields shall be
-    referenced so that parsing can rebuild the model:
-
-    class Asset(Model):
-        type: str = string("[a-zA-Z]+")
-        code: str = string("\w+")
-
-    class AssetFile(Model):
-        asset: Asset
-        version: int = integer()
-
-    template = ModelTemplate(AssetFile, "/{asset.type}/{asset.code}_{version}")
-
-    A model template is not a token of other templates. They reach it through its model
-    instead, and it stands for that model: its references go through the path of the
-    model, and its value is the instance of the model.
+    It stands for its model in the chains of other templates: its references go through
+    the path of the model, and its value is the instance of the model.
     """
 
     def __init__(self, model_cls: type[T_mod], pattern: str) -> None:
-        """Initialize the template from the fields and declared templates of the model.
+        """Initialize the node from the fields and declared templates of the model.
 
         Raises:
-            DefinitionError: a token is not a model field or declared template, or a
-                field has no token.
+            DefinitionError: the pattern has no token, a token is not a model field or
+                declared template, or a field has no token.
         """
         self._model = model_cls
         self._pattern = pattern
@@ -361,10 +341,6 @@ class ModelTemplate(AbstractTemplate[T_mod]):
         return self._model.from_dict(_match_groups(self._regex, raw))
 
     @override
-    def parse_value(self, raw: dict[str, Any]) -> T_mod:
-        return self._model.from_dict(raw)
-
-    @override
     def get_sub_chain(self, path: str) -> Chain:
         # A model template stands for its model, whose path its own path extends
         model_path = path.rpartition(".")[0]
@@ -373,6 +349,43 @@ class ModelTemplate(AbstractTemplate[T_mod]):
     @override
     def get_value(self, value: T_mod, path: str) -> object:
         return _get_model_value(value, path)
+
+
+class ModelTemplate(AbstractTemplate[T_mod]):
+    r"""A template working on the instances of a model.
+
+    The tokens of the pattern are the fields of the model, or the fields of its
+    sub-models through a dotted path. A token can also be a template declared with
+    :func:`model_template` on the model or its sub-models, matching its own pattern
+    whose fields are the ones of the model declaring it. All the fields shall be
+    referenced so that parsing can rebuild the model:
+
+    class Asset(Model):
+        type: str = string("[a-zA-Z]+")
+        code: str = string("\w+")
+
+    class AssetFile(Model):
+        asset: Asset
+        version: int = integer()
+
+    template = ModelTemplate(AssetFile, "/{asset.type}/{asset.code}_{version}")
+
+    A model template is not a token of other templates. They reach it through its model
+    instead.
+    """
+
+    def __init__(self, model_cls: type[T_mod], pattern: str) -> None:
+        """Initialize the template from the fields and declared templates of the model.
+
+        Raises:
+            DefinitionError: the pattern has no token, a token is not a model field or
+                declared template, or a field has no token.
+        """
+        self._node = ModelTemplateNode(model_cls, pattern)
+
+    @override
+    def get_node(self) -> ModelTemplateNode[T_mod]:
+        return self._node
 
 
 class ModelTemplateDescriptor:

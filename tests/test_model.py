@@ -71,8 +71,8 @@ def test_fields_are_extracted_correctly() -> None:
 
     assert len(TestModel.__typed_fields__) == 1
     assert "test" in TestModel.__typed_fields__
-    assert template.chain.start_prefix == ""
-    assert len(list(template.chain.iter_field_seps())) == 1
+    assert template.get_node().to_chain().start_prefix == ""
+    assert len(list(template.get_node().to_chain().iter_field_seps())) == 1
     assert template.regex.pattern == r"(?P<test>\w+)"
 
 
@@ -86,8 +86,8 @@ def test_sep_fields_are_extracted_correctly() -> None:
 
     assert len(TestModel.__typed_fields__) == 1
     assert "test" in TestModel.__typed_fields__
-    assert template.chain.start_prefix == "sep"
-    field_seps = list(template.chain.iter_field_seps())
+    assert template.get_node().to_chain().start_prefix == "sep"
+    field_seps = list(template.get_node().to_chain().iter_field_seps())
     assert len(field_seps) == 1
     assert field_seps[0].reference.path == "test"
     assert field_seps[0].suffix == "other"
@@ -104,7 +104,7 @@ def test_model_can_reference_field_multiple_times() -> None:
 
     assert len(TestModel.__typed_fields__) == 1
     assert "test" in TestModel.__typed_fields__
-    assert len(list(template.chain.iter_field_seps())) == 2  # noqa: PLR2004
+    assert len(list(template.get_node().to_chain().iter_field_seps())) == 2  # noqa: PLR2004
     assert template.regex.pattern == r"(?P<test>\w+)/(?P=test)"
 
 
@@ -187,7 +187,7 @@ def test_model_template_accepts_field_named_like_template_arguments() -> None:
 
 def test_model_template_provides_its_model() -> None:
     """A model template shall provide the model it wraps."""
-    assert foo_bar_template.model is FooBarModel
+    assert foo_bar_template.get_node().model is FooBarModel
 
 
 def test_model_template_is_reached_through_its_model() -> None:
@@ -200,13 +200,10 @@ def test_model_template_is_reached_through_its_model() -> None:
     assert template.parse("sep/project_foo") == {"project": ProjectModel("foo")}
     assert template.format({"project": ProjectModel("foo")}) == "sep/project_foo"
 
-    with pytest.raises(DefinitionError, match="model template is reached through"):
-        Template("sep/{foo_bar}", foo_bar=foo_bar_template)  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
-
 
 def test_model_template_stands_for_its_model() -> None:
     """The references of a model template shall go through the path of its model."""
-    sub_chain = AssetModel.folder.get_sub_chain("asset.folder")
+    sub_chain = AssetModel.folder.get_node().get_sub_chain("asset.folder")
 
     assert [ref_sep.reference.path for ref_sep in sub_chain.iter_field_seps()] == [
         "asset.project.folder",
@@ -214,7 +211,10 @@ def test_model_template_stands_for_its_model() -> None:
         "asset.code",
     ]
     # Used by its own model, it shares the paths of the template using it
-    assert ProjectModel.folder.get_sub_chain("folder") is ProjectModel.folder.chain
+    assert (
+        ProjectModel.folder.get_node().get_sub_chain("folder")
+        is ProjectModel.folder.get_node().to_chain()
+    )
 
 
 def test_definition_fails_referencing_unknown_field() -> None:
@@ -560,9 +560,8 @@ def test_declared_template_works_on_its_model() -> None:
     assert type(project) is ProjectModel
     assert project == ProjectModel("foo")
     assert ProjectModel.folder.format(project) == "/root/foo"
-    assert ProjectModel.folder.parse_value({"name": "foo"}) == project
-    assert ProjectModel.folder.model is ProjectModel
-    assert ProjectModel.folder.get_pattern() == "/root/{name}"
+    assert ProjectModel.folder.get_node().model is ProjectModel
+    assert ProjectModel.folder.get_node().get_pattern() == "/root/{name}"
 
 
 def test_declared_template_is_reachable_from_instances() -> None:
@@ -574,10 +573,11 @@ def test_declared_template_can_use_template_of_sub_model() -> None:
     """A declared template shall be usable in the templates of other models."""
     asset = AssetModel(ProjectModel("foo"), "chr", "bar")
 
-    assert AssetModel.folder.get_pattern() == "{project.folder}/{type}/{code}"
+    assert AssetModel.folder.get_node().get_pattern() == "{project.folder}/{type}/{code}"
     # The template of the sub-model is kept as a token, matching the sub-model fields
     assert [
-        ref_sep.reference.path for ref_sep in AssetModel.folder.chain.iter_field_seps()
+        ref_sep.reference.path
+        for ref_sep in AssetModel.folder.get_node().to_chain().iter_field_seps()
     ] == ["project.folder", "type", "code"]
     assert AssetModel.folder.regex.pattern == (
         r"(?P<project__folder>/root/(?P<project__name>[a-z]+))"

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import abc
+import collections
 import re
 from typing import TYPE_CHECKING
 from typing import Any
@@ -13,11 +14,13 @@ from typing_extensions import override
 
 from regma.core import AnyNode
 from regma.core import Delimiter
-from regma.core import Node
 from regma.error import DefinitionError
+from regma.error import ParseError
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
+
+    from regma.template import AbstractTemplateNode
 
 
 class Reference:
@@ -41,8 +44,8 @@ class Reference:
     def target(self) -> AnyNode:
         """Return the referenced node.
 
-        It is the field or the template which the path reaches from the tokens given to
-        the template construction.
+        It is the node of the field or template which the path reaches from the tokens
+        given to the template construction.
         """
         return self._target
 
@@ -50,13 +53,13 @@ class Reference:
         """Return the reference as a regex."""
         return self._target.to_regex()
 
-    def format(self, value: object, owner: AnyNode) -> str:
+    def format(self, value: object, owner: AbstractTemplateNode[Any]) -> str:
         """Return the formatted value for the reference.
 
-        The value is the one of the owner of the reference, the node which its path
-        starts from, such as the template whose chain holds the reference.
+        The value is the one of the owner of the reference: the node of the template
+        whose chain holds the reference, which its path starts from.
         """
-        return self._target.format_value(owner.get_value(value, self._path))
+        return self._target.format(owner.get_value(value, self._path))
 
 
 class RefSep:
@@ -126,11 +129,52 @@ class RegexBuilder(ChainVisitor[str]):
         return "".join(regexes)
 
 
-def _get_reference(tokens: dict[str, AnyNode], path: str) -> Reference:
-    """Return the reference of the node which the given path reaches from the tokens.
+def _nest_dict(data: dict[str, Any]) -> dict[str, Any]:
+    """Return the given dictionary keyed by dotted paths as nested dictionaries.
 
-    The tokens hold nodes by path, such as the fields and templates of a model, and the
-    other paths go through a token holding nodes, such as a template.
+    The keys keep the order of their first paths.
+    """
+    nested_data: dict[str, Any] = {}
+    data_by_parent: dict[str, dict[str, Any]] = collections.defaultdict(dict)
+    for path, value in data.items():
+        parent, _, sub_path = path.partition(".")
+        if sub_path:
+            data_by_parent[parent][sub_path] = value
+            nested_data.setdefault(parent, None)
+        else:
+            nested_data[path] = value
+
+    # The paths through a key take over a value given to the key itself
+    for parent, sub_data in data_by_parent.items():
+        nested_data[parent] = _nest_dict(sub_data)
+
+    return nested_data
+
+
+def _match_groups(regex: re.Pattern[str], raw: str) -> dict[str, Any]:
+    """Return the strings which the groups of the regex match, nested by token.
+
+    Raises:
+        ParseError: the regex does not match the string.
+    """
+    data = regex.match(raw)
+    if not data:
+        msg = f"Template regex {regex.pattern} does not match {raw}."
+        raise ParseError(msg)
+
+    # The regex groups are named after the reference paths, with __ in place of dots
+    groups = {
+        group_name.replace("__", "."): value
+        for group_name, value in data.groupdict().items()
+    }
+    return _nest_dict(groups)
+
+
+def _get_reference(tokens: dict[str, AnyNode], path: str) -> Reference:
+    """Return the reference of the token of the given path.
+
+    The tokens hold nodes by path, such as the fields and templates of a model by their
+    dotted paths. No path goes through a token to reach the nodes it holds.
     """
     if path.startswith("_") or path.endswith("_") or "__" in path:
         msg = (
@@ -147,13 +191,8 @@ def _get_reference(tokens: dict[str, AnyNode], path: str) -> Reference:
 
     token_name, _, sub_path = path.partition(".")
     if token_name in tokens:
-        try:
-            node = tokens[token_name].get_node(sub_path)
-        except KeyError as e:
-            msg = f"Invalid token {path!r}: {token_name!r} has no {sub_path!r}"
-            raise DefinitionError(msg) from e
-
-        return Reference(path, node)
+        msg = f"Invalid token {path!r}: {token_name!r} has no {sub_path!r}"
+        raise DefinitionError(msg)
 
     # A path holding nodes without being one, such as a model, matches nothing itself
     if any(other_path.startswith(f"{token_name}.") for other_path in tokens):
@@ -177,9 +216,15 @@ class Chain:
         """Return a chain constructed from the given pattern.
 
         Raises:
-            DefinitionError: the chain is not constructed properly.
+            DefinitionError: the pattern has no token, or the chain is not constructed
+                properly.
         """
         token_re = Delimiter.CURLY.token_re()
+        # Without tokens, a pattern only matches itself and has no purpose
+        if not token_re.search(pattern):
+            msg = f"Pattern {pattern!r} has no token"
+            raise DefinitionError(msg)
+
         chain = Chain.empty()
         cursor = 0
 
@@ -234,62 +279,16 @@ class Chain:
         """Return the ordered sequence of template nodes."""
         yield from self._ref_seps
 
-    def get_node(self, path: str) -> AnyNode:
-        """Return the node referenced with the given path, or reached through one.
-
-        Raises:
-            KeyError: no node is reached by the path.
-        """
-        for ref_sep in self._ref_seps:
-            if ref_sep.reference.path == path:
-                return ref_sep.reference.target
-
-        # The other paths go through the node referenced with their first name
-        token_name, _, sub_path = path.partition(".")
-        if not sub_path:
-            raise KeyError(path)
-
-        return self.get_node(token_name).get_node(sub_path)
-
     def to_regex(self) -> str:
         """Return the regex associated to the chain."""
         return RegexBuilder().walk(self)
 
-    def format(self, value: object, owner: AnyNode) -> str:
+    def format(self, value: object, owner: AbstractTemplateNode[Any]) -> str:
         """Return the formatted string of this chain.
 
-        The value is the one of the owner of the chain, the node which the paths of its
-        references start from.
+        The value is the one of the owner of the chain: the node of the template which
+        the paths of its references start from.
         """
         return self._prefix + "".join(
             f"{n.reference.format(value, owner)}{n.suffix}" for n in self._ref_seps
         )
-
-
-class ChainCompound(Node[object, dict[str, Any]]):
-    """A reusable chain as a node to construct nested chains."""
-
-    def __init__(self, chain: Chain) -> None:
-        """Initialize the chain compound node."""
-        self._chain = chain
-        self._regex = self._chain.to_regex()
-
-    @override
-    def to_regex(self) -> str:
-        return self._regex
-
-    @override
-    def to_chain(self) -> Chain | None:
-        return self._chain
-
-    @override
-    def format_value(self, value: object) -> str:
-        return self._chain.format(value, self)
-
-    @override
-    def parse_value(self, raw: dict[str, Any]) -> object:
-        return raw
-
-    @override
-    def get_node(self, path: str) -> AnyNode:
-        return self._chain.get_node(path)

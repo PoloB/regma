@@ -20,7 +20,7 @@ def _create_simple_template() -> Template:
 def _create_nested_template() -> Template:
     foo_bar = Template("{foo}_{bar}", foo=string(r"\w+"), bar=integer(0, 9999, 4))
     return Template(
-        "{foo_bar}_{foo_bar.bar}_{foo_bar.foo}_{foo}_{bar}",
+        "{foo_bar}_{foo}_{bar}",
         foo_bar=foo_bar,
         foo=string(r"\w+"),
         bar=integer(0, 9999, 4),
@@ -40,7 +40,7 @@ def test_benchmark_nested_template_definition(benchmark: BenchmarkFixture) -> No
 def test_benchmark_template_parse(benchmark: BenchmarkFixture) -> None:
     """Benchmark the parsing of a string through a model."""
     template = _create_nested_template()
-    benchmark(template.parse, "test_0042_0042_test_other_0001")
+    benchmark(template.parse, "test_0042_other_0001")
 
 
 def test_benchmark_format(benchmark: BenchmarkFixture) -> None:

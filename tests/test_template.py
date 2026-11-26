@@ -44,7 +44,13 @@ def test_template_init() -> None:
     """A template shall initialize correctly."""
     field = StrField(r"\w+")
     template = Template("{field}", field=field)
-    assert template.get_pattern() == r"{field}"
+    assert template.get_node().get_pattern() == r"{field}"
+
+
+def test_template_fails_without_token() -> None:
+    """A template shall have tokens, which give it its purpose."""
+    with pytest.raises(DefinitionError, match="Pattern 'abc' has no token"):
+        Template("abc", a=string("a"))
 
 
 @pytest.mark.parametrize(
@@ -53,11 +59,11 @@ def test_template_init() -> None:
         (Template("{a}", a=StrField(r"\w+")), r"(?P<a>\w+)"),
         (
             Template(
-                "{t}_{a}",
+                "{t}_{a}_{t}",
                 t=Template("{a}_{b}", a=StrField(r"a"), b=StrField(r"b")),
                 a=StrField(r"a"),
             ),
-            r"(?P<t>(?P<t__a>a)_(?P<t__b>b))_(?P<a>a)",
+            r"(?P<t>(?P<t__a>a)_(?P<t__b>b))_(?P<a>a)_(?P=t)",
         ),
     ],
 )
@@ -79,6 +85,13 @@ def test_template_regex(template: Template, regex: str) -> None:
             {"t": {"a": "a", "b": "b"}, "a": "a"},
             "a_b_a",
         ),
+        (
+            Template(
+                "{t}/{t}", t=Template("{a}_{b}", a=StrField(r"a"), b=StrField(r"b"))
+            ),
+            {"t": {"a": "a", "b": "b"}},
+            "a_b/a_b",
+        ),
     ],
 )
 def test_template_format(template: Template, value: dict[str, Any], result: str) -> None:
@@ -98,6 +111,13 @@ def test_template_format(template: Template, value: dict[str, Any], result: str)
             ),
             "a_b_a",
             {"t": {"a": "a", "b": "b"}, "a": "a"},
+        ),
+        (
+            Template(
+                "{t}/{t}", t=Template("{a}_{b}", a=StrField(r"a"), b=StrField(r"b"))
+            ),
+            "a_b/a_b",
+            {"t": {"a": "a", "b": "b"}},
         ),
     ],
 )
@@ -126,41 +146,10 @@ def test_template_parses_values_of_nested_templates() -> None:
     assert template.format(value) == "1/2/chr_toto"
 
 
-def test_template_reaches_tokens_of_template_token() -> None:
-    """Dotted tokens shall reach the tokens of a template token."""
-    template = Template("{t}/{t.b}", t=Template("{a}_{b}", a=string("a"), b=string("b")))
-
-    assert template.regex.pattern == r"(?P<t>(?P<t__a>a)_(?P<t__b>b))/(?P=t__b)"
-    assert template.parse("a_b/b") == {"t": {"a": "a", "b": "b"}}
-    assert template.format({"t": {"a": "a", "b": "b"}}) == "a_b/b"
-
-
-def test_template_reaches_tokens_of_nested_template_tokens() -> None:
-    """Dotted tokens shall reach the tokens of a template token of a template token."""
-    u = Template("{a}_{b}", a=string("a"), b=string("b"))
-    template = Template("{t}/{t.u.b}", t=Template("{u}", u=u))
-    value = {"t": {"u": {"a": "a", "b": "b"}}}
-
-    assert template.regex.pattern == (
-        r"(?P<t>(?P<t__u>(?P<t__u__a>a)_(?P<t__u__b>b)))/(?P=t__u__b)"
-    )
-    assert template.parse("a_b/b") == value
-    assert template.format(value) == "a_b/b"
-
-
-def test_template_reaches_model_tokens_of_template_token() -> None:
-    """Dotted tokens shall reach the fields of a model token of a template token."""
-    template = Template(
-        "{t}/{t.asset.type}", t=Template("{asset.name}", asset=AssetModel)
-    )
-    value = {"t": {"asset": AssetModel("chr", "toto")}}
-
-    assert template.regex.pattern == (
-        r"(?P<t>(?P<t__asset__name>(?P<t__asset__type>[a-z]+)"
-        r"_(?P<t__asset__code>[a-z]+)))/(?P=t__asset__type)"
-    )
-    assert template.parse("chr_toto/chr") == value
-    assert template.format(value) == "chr_toto/chr"
+def test_template_fails_reaching_tokens_of_template_token() -> None:
+    """A template token is used whole, so dotted tokens cannot reach its tokens."""
+    with pytest.raises(DefinitionError, match="'t' has no 'b'"):
+        Template("{t}/{t.b}", t=Template("{a}_{b}", a=string("a"), b=string("b")))
 
 
 def test_template_uses_model_field_as_field() -> None:
@@ -171,12 +160,6 @@ def test_template_uses_model_field_as_field() -> None:
     assert template.regex.pattern == r"(?P<kind>[a-z]+)"
     assert template.parse("chr") == {"kind": "chr"}
     assert template.format({"kind": "chr"}) == "chr"
-
-
-def test_template_fails_with_model_template_token() -> None:
-    """A model template shall be reached through its model rather than be a token."""
-    with pytest.raises(DefinitionError, match="neither a field, a template nor a model"):
-        Template("{folder}", folder=AssetModel.folder)  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
 
 
 def test_template_model_token_reaches_fields() -> None:
@@ -197,11 +180,10 @@ def test_template_model_token_reaches_declared_templates() -> None:
     variant = VariantModel(AssetModel("chr", "toto"), "red")
 
     # The declared templates are kept as tokens of the template
-    assert [ref_sep.reference.path for ref_sep in template.chain.iter_field_seps()] == [
-        "variant.folder",
-        "variant.asset.name",
-        "variant.code",
-    ]
+    assert [
+        ref_sep.reference.path
+        for ref_sep in template.get_node().to_chain().iter_field_seps()
+    ] == ["variant.folder", "variant.asset.name", "variant.code"]
     assert template.format({"variant": variant}) == (
         "/root/chr/toto/variant_red/chr_toto_red"
     )
@@ -231,7 +213,7 @@ def test_template_mixes_fields_and_model_tokens() -> None:
     assert template.format(value) == path
     assert parsed == value
     assert type(parsed["version"]) is VersionModel
-    # The values follow the order of the token definitions
+    # The values follow the order of the tokens in the pattern
     assert list(parsed) == ["variant", "task", "version"]
 
 
@@ -269,15 +251,6 @@ def test_template_fails_with_missing_model_field() -> None:
     """A template shall capture all the fields of a model to build its instance."""
     with pytest.raises(DefinitionError, match=r"\['variant\.asset\.code'\]"):
         Template("{variant.asset.type}/{variant.code}", variant=VariantModel)
-
-
-def test_template_fails_with_missing_field_of_template_token() -> None:
-    """A template shall capture all the fields matched by a template token."""
-    with pytest.raises(DefinitionError, match=r"\['t\.a'\]"):
-        Template("{t.b}", t=Template("{a}_{b}", a=string("a"), b=string("b")))
-
-    with pytest.raises(DefinitionError, match=r"\['t\.asset\.code'\]"):
-        Template("{t.asset.type}", t=Template("{asset.name}", asset=AssetModel))
 
 
 def test_template_fails_referencing_unknown_element_of_model() -> None:

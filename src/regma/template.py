@@ -3,23 +3,22 @@
 from __future__ import annotations
 
 import abc
-import collections
 import re
 from typing import TYPE_CHECKING
 from typing import Any
+from typing import Generic
 from typing import TypeVar
 
 from typing_extensions import override
 
 from regma.chain import Chain
+from regma.chain import _match_groups
 from regma.core import Node
 from regma.error import DefinitionError
-from regma.error import ParseError
 from regma.field import AbstractField
-from regma.field import BoundField
+from regma.field import FieldNode
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
     from collections.abc import Iterable
     from collections.abc import Iterator
     from collections.abc import Mapping
@@ -30,56 +29,20 @@ if TYPE_CHECKING:
 T_value = TypeVar("T_value")
 
 
-def _nest_dict(data: dict[str, Any]) -> dict[str, Any]:
-    """Return the given dictionary keyed by dotted paths as nested dictionaries."""
-    nested_data: dict[str, Any] = {}
-    data_by_parent: dict[str, dict[str, Any]] = collections.defaultdict(dict)
-    for path, value in data.items():
-        parent, _, sub_path = path.partition(".")
-        if sub_path:
-            data_by_parent[parent][sub_path] = value
-        else:
-            nested_data[path] = value
-
-    # The paths through a key take over a value given to the key itself
-    for parent, sub_data in data_by_parent.items():
-        nested_data[parent] = _nest_dict(sub_data)
-
-    return nested_data
-
-
-def _match_groups(regex: re.Pattern[str], raw: str) -> dict[str, Any]:
-    """Return the strings which the groups of the regex match, nested by token.
-
-    Raises:
-        ParseError: the regex does not match the string.
-    """
-    data = regex.match(raw)
-    if not data:
-        msg = f"Template regex {regex.pattern} does not match {raw}."
-        raise ParseError(msg)
-
-    # The regex groups are named after the reference paths, with __ in place of dots
-    groups = {
-        group_name.replace("__", "."): value
-        for group_name, value in data.groupdict().items()
-    }
-    return _nest_dict(groups)
-
-
 def _iter_model_nodes(
     model_cls: type[Model], prefix: str
 ) -> Iterator[tuple[str, AnyNode]]:
-    """Yield the fields and declared templates of the model and its sub-models, by path.
+    """Yield the nodes of the fields and declared templates of the model, by path.
 
-    The prefix starts all the paths: the path of the model followed by a dot, or nothing
-    for the paths from the model itself.
+    The nodes of its sub-models follow, through their paths. The prefix starts all the
+    paths: the path of the model followed by a dot, or nothing for the paths from the
+    model itself.
     """
     for field_name, bound_field in model_cls.__typed_fields__.items():
-        yield f"{prefix}{field_name}", bound_field.field
+        yield f"{prefix}{field_name}", bound_field
 
     for template_name, template in model_cls.__templates__.items():
-        yield f"{prefix}{template_name}", template
+        yield f"{prefix}{template_name}", template.get_node()
 
     for field_name, sub_model in model_cls.__model_refs__.items():
         yield from _iter_model_nodes(sub_model, f"{prefix}{field_name}.")
@@ -102,14 +65,13 @@ def _get_model_value(instance: Model, path: str) -> object:
 
 
 def _check_missing_fields(
-    template: AbstractTemplate[Any], models: Mapping[str, type[Model]]
+    template: AbstractTemplateNode[Any], models: Mapping[str, type[Model]]
 ) -> None:
     """Check the regex of the template captures all the fields building its value.
 
-    Parsing builds the value of each token of the pattern: from all the fields of its
-    model for a model token, given in the models by name, or from all the fields of its
-    chain for another token. A model given under an empty name builds the whole value,
-    as for a model template.
+    Parsing builds the instance of each model token of the pattern from all the fields
+    of its model, given in the models by name. A model given under an empty name builds
+    the whole value, as for a model template. The other tokens are captured whole.
 
     Raises:
         DefinitionError: the regex of the template does not capture a field.
@@ -120,145 +82,120 @@ def _check_missing_fields(
     token_names: Iterable[str] = (
         [""]
         if "" in models
-        else dict.fromkeys(
+        else {
             ref_sep.reference.path.partition(".")[0]
-            for ref_sep in template.chain.iter_field_seps()
-        )
+            for ref_sep in template.to_chain().iter_field_seps()
+        }
     )
-
-    # The nodes whose values build the value of the template, by path
-    nodes: list[tuple[str, AnyNode]] = []
-    for token_name in token_names:
-        if token_name in models:
-            # The instance of a model is built from the values of all its fields
-            prefix = f"{token_name}." if token_name else ""
-            nodes.extend(_iter_model_nodes(models[token_name], prefix))
-        else:
-            nodes.append((token_name, template.get_node(token_name)))
-
-    missing: set[str] = set()
-    while nodes:
-        path, node = nodes.pop()
-        # The value of a template is built from all the fields of its chain, whose
-        # references go through the path of the template
-        chain = node.get_sub_chain(path)
-        if chain is not None:
-            nodes.extend(
-                (ref_sep.reference.path, ref_sep.reference.target)
-                for ref_sep in chain.iter_field_seps()
-            )
-        elif path not in captured:
-            # A field has a value of its own, which the regex shall capture
-            missing.add(path)
-
-    if missing:
-        msg = (
-            f"Template {template.get_pattern()!r} does not reference fields "
-            f"{sorted(missing)}"
+    missing = sorted(
+        path
+        for token_name in token_names
+        if token_name in models
+        for path, node in _iter_model_nodes(
+            models[token_name], f"{token_name}." if token_name else ""
         )
+        # The templates declared on a model are built from its fields, which are nodes
+        # of the model too
+        if node.to_chain() is None and path not in captured
+    )
+    if missing:
+        msg = f"Template {template.get_pattern()!r} does not reference fields {missing}"
         raise DefinitionError(msg)
 
 
-class AbstractTemplate(Node[T_value, dict[str, Any]]):
-    """Abstract base for all templates, converting a value from and to a string.
+class AbstractTemplateNode(Node[T_value]):
+    """Abstract base for the nodes of the templates.
 
-    A template is also a node, so that chains can reference it: a template as a token
-    of another template, and a model template through its model.
+    The chains of other templates reference the node of a template: a template as a
+    token, and a model template through its model.
     """
 
     @abc.abstractmethod
     def get_pattern(self) -> str:
-        """Return the pattern string of this template."""
+        """Return the pattern string of the template."""
 
     @override
     @abc.abstractmethod
     def to_chain(self) -> Chain:
-        """Return the chain of the pattern of this template."""
+        """Return the chain of the pattern of the template."""
 
     @abc.abstractmethod
+    def get_value(self, value: T_value, path: str) -> object:
+        """Return the value reached by the path from the value of the template."""
+
+    @property
+    def regex(self) -> re.Pattern[str]:
+        """Return the regex of the template."""
+        return re.compile(self.to_regex())
+
+    @override
+    def format(self, value: T_value) -> str:
+        return self.to_chain().format(value, self)
+
+
+class AbstractTemplate(abc.ABC, Generic[T_value]):
+    """Abstract base for all templates, converting a value from and to a string.
+
+    The node of a template does the conversions, and the chains of other templates
+    reference it to build them.
+    """
+
+    @abc.abstractmethod
+    def get_node(self) -> AbstractTemplateNode[T_value]:
+        """Return the node of the template, used to build other templates."""
+
+    @property
+    def regex(self) -> re.Pattern[str]:
+        """Return the regex matching the strings of the template."""
+        return self.get_node().regex
+
     def parse(self, raw: str) -> T_value:
-        """Parse this template with the given string.
+        """Return the value held by the given string.
 
         Raises:
             ParseError: the string does not match the template, or holds a value which
                 is not valid for its field.
         """
-
-    @property
-    def chain(self) -> Chain:
-        """Return the chain associated to this template."""
-        return self.to_chain()
-
-    @property
-    def regex(self) -> re.Pattern[str]:
-        """Return the regex of this template."""
-        return re.compile(self.to_regex())
+        return self.get_node().parse(raw)
 
     def format(self, value: T_value) -> str:
-        """Format this template with the given value."""
-        return self.to_chain().format(value, self)
-
-    @override
-    def format_value(self, value: T_value) -> str:
-        return self.format(value)
+        """Return the string holding the given value."""
+        return self.get_node().format(value)
 
 
-class Template(AbstractTemplate[dict[str, Any]]):
-    """A template working on dictionaries holding the value of each token.
+class TemplateNode(AbstractTemplateNode[dict[str, Any]]):
+    """The node of a template working on dictionaries holding the value of each token.
 
-    A token is defined by a field, another template or a model, and a field of a model
-    is used as its field. The tokens of a model reach its fields and declared templates
-    through dotted paths, and its value is an instance of the model:
-
-    class Asset(Model):
-        type: str = string("[a-z]+")
-        code: str = string("[a-z]+")
-        path = model_template("assets/{type}/{code}")
-
-    template = Template("{asset.path}/{task}", asset=Asset, task=string("[a-z]+"))
-
-    template.parse("assets/chr/toto/rig")
-    # {"asset": Asset("chr", "toto"), "task": "rig"}
-
-    A template declared on a model is reached through the model, so it is not a token.
-    The values only hold the tokens of the pattern, the other tokens are ignored.
+    It references the node of each field and template token, and the nodes of the
+    fields and declared templates of each model token by dotted path.
     """
 
     def __init__(
-        self,
-        pattern: str,
-        /,
-        **tokens: AbstractField[Any] | BoundField[Any] | Template | type[Model],
+        self, pattern: str, /, **tokens: AbstractField[Any] | Template | type[Model]
     ) -> None:
-        """Initialize the template from its pattern and the definitions of its tokens.
+        """Initialize the node from the pattern and the definitions of the tokens.
 
         Raises:
-            DefinitionError: a token is neither a field, a template nor a model, a token
-                of the pattern reaches no field or template, or the pattern does not
-                reference all the fields building the value of a token.
+            DefinitionError: the pattern has no token, a token of the pattern reaches no
+                field or template, or the pattern does not reference all the fields of a
+                model token.
         """
         self._pattern = pattern
-        # The fields and templates by path, the ones of a model token through its name
+        # The nodes of the fields and templates by path, the ones of a model token
+        # through its name
         self._nodes: dict[str, AnyNode] = {}
         self._models: dict[str, type[Model]] = {}
-        # The functions parsing the values of the tokens, in the order of the tokens
-        self._parsers: dict[str, Callable[[Any], object]] = {}
+        self._templates: dict[str, TemplateNode] = {}
         for token_name, token in tokens.items():
-            if isinstance(token, (AbstractField, BoundField, Template)):
-                # A field of a model is used as its field
-                node = token.field if isinstance(token, BoundField) else token
+            if isinstance(token, AbstractField):
+                self._nodes[token_name] = FieldNode(token)
+            elif isinstance(token, Template):
+                node = token.get_node()
                 self._nodes[token_name] = node
-                self._parsers[token_name] = node.parse_value
-            elif isinstance(token, type):
+                self._templates[token_name] = node
+            else:
                 self._models[token_name] = token
                 self._nodes.update(_iter_model_nodes(token, f"{token_name}."))
-                self._parsers[token_name] = token.from_dict
-            else:
-                msg = (
-                    f"Token {token_name!r} is neither a field, a template nor a model, "
-                    "a model template is reached through its model"
-                )
-                raise DefinitionError(msg)
 
         self._chain = Chain.from_pattern(pattern, **self._nodes)
         self._regex = re.compile(self._chain.to_regex())
@@ -278,35 +215,69 @@ class Template(AbstractTemplate[dict[str, Any]]):
 
     @override
     def parse(self, raw: str) -> dict[str, Any]:
-        return self.parse_value(_match_groups(self._regex, raw))
+        return self._parse_groups(_match_groups(self._regex, raw))
 
-    @override
-    def parse_value(self, raw: dict[str, Any]) -> dict[str, Any]:
-        # The tokens missing from the pattern have no string, so no value
-        return {
-            token_name: parse(raw[token_name])
-            for token_name, parse in self._parsers.items()
-            if token_name in raw
-        }
+    def _parse_groups(self, groups: dict[str, Any]) -> dict[str, Any]:
+        """Return the value of the template from the strings which its groups match.
 
-    @override
-    def get_node(self, path: str) -> AnyNode:
-        if path in self._nodes:
-            return self._nodes[path]
+        The groups of a model or template token are nested under its name, so that a
+        template token builds its value from them rather than matching its own regex.
+        """
+        values: dict[str, Any] = {}
+        for token_name, token_groups in groups.items():
+            if token_name in self._models:
+                values[token_name] = self._models[token_name].from_dict(token_groups)
+            elif token_name in self._templates:
+                template: TemplateNode = self._templates[token_name]
+                values[token_name] = template._parse_groups(token_groups)
+            else:
+                values[token_name] = self._nodes[token_name].parse(token_groups)
 
-        # The other paths go through a token holding nodes, such as a template
-        token_name, _, sub_path = path.partition(".")
-        return self._nodes[token_name].get_node(sub_path)
+        return values
 
     @override
     def get_value(self, value: dict[str, Any], path: str) -> object:
         token_name, _, sub_path = path.partition(".")
         token_value = value[token_name]
-        if not sub_path:
-            return token_value
+        # Only the paths of a model token are dotted, through the attributes of its
+        # instance
+        return _get_model_value(token_value, sub_path) if sub_path else token_value
 
-        # The instance of a model token holds the values of its fields as attributes
-        if token_name in self._models:
-            return _get_model_value(token_value, sub_path)
 
-        return self._nodes[token_name].get_value(token_value, sub_path)
+class Template(AbstractTemplate[dict[str, Any]]):
+    """A template working on dictionaries holding the value of each token.
+
+    A token is defined by a field, another template or a model. The tokens of a model
+    reach its fields and declared templates through dotted paths, and its value is an
+    instance of the model:
+
+    class Asset(Model):
+        type: str = string("[a-z]+")
+        code: str = string("[a-z]+")
+        path = model_template("assets/{type}/{code}")
+
+    template = Template("{asset.path}/{task}", asset=Asset, task=string("[a-z]+"))
+
+    template.parse("assets/chr/toto/rig")
+    # {"asset": Asset("chr", "toto"), "task": "rig"}
+
+    A template token is used whole: dotted tokens only reach the elements of a model. A
+    template declared on a model is reached through the model, so it is not a token.
+    The values only hold the tokens of the pattern, the other tokens are ignored.
+    """
+
+    def __init__(
+        self, pattern: str, /, **tokens: AbstractField[Any] | Template | type[Model]
+    ) -> None:
+        """Initialize the template from its pattern and the definitions of its tokens.
+
+        Raises:
+            DefinitionError: the pattern has no token, a token of the pattern reaches no
+                field or template, or the pattern does not reference all the fields of a
+                model token.
+        """
+        self._node = TemplateNode(pattern, **tokens)
+
+    @override
+    def get_node(self) -> TemplateNode:
+        return self._node

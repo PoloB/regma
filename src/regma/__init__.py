@@ -1,6 +1,5 @@
 """Object-based, bidirectional string templating with declarative result types."""
 
-from regma.core import Node
 from regma.error import DefinitionError
 from regma.error import FormatError
 from regma.error import ParseError
@@ -20,7 +19,6 @@ __all__ = [
     "FormatError",
     "Model",
     "ModelTemplate",
-    "Node",
     "ParseError",
     "RegmaError",
     "Template",

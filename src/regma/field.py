@@ -20,10 +20,10 @@ from regma.error import ValidationError
 T_field = TypeVar("T_field", bound=Any)
 
 
-class AbstractField(Node[T_field, str]):
+class AbstractField(abc.ABC, Generic[T_field]):
     """Abstract base for all atomic fields.
 
-    A field is also a node, so that templates can use it as a token.
+    Templates and models bind a field into their chains through a FieldNode.
     """
 
     def __init__(self, strictness: Strictness = Strictness.ALL) -> None:
@@ -37,14 +37,10 @@ class AbstractField(Node[T_field, str]):
         """Return the strictness of the field."""
         return self._strictness
 
-    @override
+    @property
     @abc.abstractmethod
-    def to_regex(self) -> str:
-        """Return the regex for this field."""
-
-    @override
-    def to_chain(self) -> None:
-        return None
+    def regex(self) -> re.Pattern[str]:
+        """Return the regex matching the strings of the field."""
 
     @abc.abstractmethod
     def get_supported_types(self) -> tuple[type[T_field]]:
@@ -62,8 +58,7 @@ class AbstractField(Node[T_field, str]):
     def _format_value(self, value: T_field) -> str:
         """Return the formatted value for the given string."""
 
-    @override
-    def parse_value(self, raw: str) -> T_field:
+    def parse(self, raw: str) -> T_field:
         """Parse the value, handling validation."""
         try:
             value = self._parse_value(raw)
@@ -78,8 +73,7 @@ class AbstractField(Node[T_field, str]):
 
         return value
 
-    @override
-    def format_value(self, value: T_field) -> str:
+    def format(self, value: T_field) -> str:
         """Format the value to string, handling validation."""
         if self._strict_format:
             try:
@@ -93,46 +87,24 @@ class AbstractField(Node[T_field, str]):
             raise FormatError from e
 
 
-class BoundField(Node[T_field, str], Generic[T_field]):
-    """A field bound to a template model through an attribute."""
+class FieldNode(Node[T_field]):
+    """The node of a field, binding it into the chains of templates and models."""
 
-    def __init__(self, field_name: str, field: AbstractField[T_field]) -> None:
-        """Initialize the bound field.
-
-        The field name is the name of the attribute the field is bound to.
-
-        For example, in the following template model:
-
-        class ExampleModel(TemplateModel):
-            __template__ = "{test}"
-            test: str = StrField(".+")
-
-        The field name is 'test' and the field is StrField(".+")
-        """
-        self._field_name = field_name
+    def __init__(self, field: AbstractField[T_field]) -> None:
+        """Initialize the node of the given field."""
         self._field = field
-
-    @property
-    def field_name(self) -> str:
-        """Return the name of the bound field."""
-        return self._field_name
-
-    @property
-    def field(self) -> AbstractField[T_field]:
-        """Return the bound field."""
-        return self._field
 
     @override
     def to_regex(self) -> str:
-        return self._field.to_regex()
+        return self._field.regex.pattern
 
     @override
-    def format_value(self, value: T_field) -> str:
-        return self._field.format_value(value)
+    def format(self, value: T_field) -> str:
+        return self._field.format(value)
 
     @override
-    def parse_value(self, raw: str) -> T_field:
-        return self._field.parse_value(raw)
+    def parse(self, raw: str) -> T_field:
+        return self._field.parse(raw)
 
     @override
     def to_chain(self) -> None:
@@ -146,15 +118,17 @@ class PatternField(AbstractField[T_field], abc.ABC):
         """Initialize the field."""
         super().__init__(strictness)
         self._pattern = pattern
+        self._regex = re.compile(pattern)
 
     @property
     def pattern(self) -> str:
         """Return the pattern for this field."""
         return self._pattern
 
+    @property
     @override
-    def to_regex(self) -> str:
-        return self.pattern
+    def regex(self) -> re.Pattern[str]:
+        return self._regex
 
 
 class StrField(PatternField[str]):
@@ -311,9 +285,10 @@ class CustomField(AbstractField[T_field]):
         """Return the custom field."""
         return self._custom_field
 
+    @property
     @override
-    def to_regex(self) -> str:
-        return self._custom_field.to_regex()
+    def regex(self) -> re.Pattern[str]:
+        return self._custom_field.regex
 
     @override
     def get_supported_types(self) -> tuple[type[T_field]]:
@@ -325,11 +300,11 @@ class CustomField(AbstractField[T_field]):
 
     @override
     def _parse_value(self, raw: str) -> T_field:
-        return self._custom_field.parse_value(raw)
+        return self._custom_field.parse(raw)
 
     @override
     def _format_value(self, value: T_field) -> str:
-        return self._custom_field.format_value(value)
+        return self._custom_field.format(value)
 
 
 def custom_field(field: AbstractField[T_field]) -> Any:  # noqa: ANN401

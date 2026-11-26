@@ -15,12 +15,15 @@ if TYPE_CHECKING:
     from regma.chain import Chain
 
 
-T_format = TypeVar("T_format", bound=Any)
-T_parse = TypeVar("T_parse", bound=Any)
+T_value = TypeVar("T_value", bound=Any)
 
 
-class Node(abc.ABC, Generic[T_format, T_parse]):
-    """Anything that can participate in a template chain."""
+class Node(abc.ABC, Generic[T_value]):
+    """Anything that can participate in a template chain.
+
+    A node converts its values from and to the strings which its regex matches. The
+    node of a field is a FieldNode, and templates provide theirs through get_node().
+    """
 
     @abc.abstractmethod
     def to_regex(self) -> str:
@@ -31,12 +34,17 @@ class Node(abc.ABC, Generic[T_format, T_parse]):
         """Return the element as chain, None if it has no chain of its own."""
 
     @abc.abstractmethod
-    def format_value(self, value: T_format) -> str:
+    def format(self, value: T_value) -> str:
         """Format the given value to a string."""
 
     @abc.abstractmethod
-    def parse_value(self, raw: T_parse) -> T_format:
-        """Parse the given string and return the parsed value."""
+    def parse(self, raw: str) -> T_value:
+        """Parse the given string and return the parsed value.
+
+        Raises:
+            ParseError: the string does not match the element, or holds a value which
+                is not valid for its field.
+        """
 
     def get_sub_chain(self, path: str) -> Chain | None:
         """Return the chain of the element referenced by the given path.
@@ -46,29 +54,8 @@ class Node(abc.ABC, Generic[T_format, T_parse]):
         chain = self.to_chain()
         return None if chain is None else chain.through_path(path)
 
-    def get_node(self, path: str) -> AnyNode:
-        """Return the node reached through this element by the given path.
 
-        Raises:
-            KeyError: no node is reached by the path, as by default.
-        """
-        raise KeyError(path)
-
-    def get_value(self, value: T_format, path: str) -> Any:  # noqa: ANN401
-        """Return the value of the node reached by the given path from the given value.
-
-        By default, the value holds the values of the nodes by name, such as a dict, and
-        the node of the first name of a dotted path gives the value of the rest.
-        """
-        token_name, _, sub_path = path.partition(".")
-        token_value = value[token_name]
-        if not sub_path:
-            return token_value
-
-        return self.get_node(token_name).get_value(token_value, sub_path)
-
-
-AnyNode = Node[Any, Any]
+AnyNode = Node[Any]
 
 
 class Strictness(enum.Flag):
