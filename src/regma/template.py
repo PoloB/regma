@@ -54,9 +54,10 @@ def _get_model_value(instance: Model, path: str) -> object:
     The path goes through the sub-models of the instance, and the value of a template
     declared on a model is the instance of the model.
     """
-    *attrs, last_attr = path.split(".")
-    for attr in attrs:
-        instance = getattr(instance, attr)
+    model_path, _, last_attr = path.rpartition(".")
+    if model_path:
+        for attr in model_path.split("."):
+            instance = getattr(instance, attr)
 
     if last_attr in type(instance).__templates__:
         return instance
@@ -217,21 +218,30 @@ class TemplateNode(AbstractTemplateNode[dict[str, Any]]):
     def parse(self, raw: str) -> dict[str, Any]:
         return self._parse_groups(_match_groups(self._regex, raw))
 
-    def _parse_groups(self, groups: dict[str, Any]) -> dict[str, Any]:
+    def _parse_groups(self, groups: dict[str, str]) -> dict[str, Any]:
         """Return the value of the template from the strings which its groups match.
 
-        The groups of a model or template token are nested under its name, so that a
-        template token builds its value from them rather than matching its own regex.
+        The groups are keyed by their paths from the template. The ones of a model or
+        template token are split by token, so that a model builds its instance from
+        them, and a template token builds its value from them rather than matching its
+        own regex.
         """
+        token_groups: dict[str, dict[str, str]] = {}
+        for path, value in groups.items():
+            token_name, _, sub_path = path.partition(".")
+            token_groups.setdefault(token_name, {})[sub_path] = value
+
         values: dict[str, Any] = {}
-        for token_name, token_groups in groups.items():
+        for token_name, sub_groups in token_groups.items():
             if token_name in self._models:
-                values[token_name] = self._models[token_name].from_dict(token_groups)
+                values[token_name] = self._models[token_name].from_flat_dict(sub_groups)
             elif token_name in self._templates:
+                # The group of a template token holds its whole string
+                del sub_groups[""]
                 template: TemplateNode = self._templates[token_name]
-                values[token_name] = template._parse_groups(token_groups)
+                values[token_name] = template._parse_groups(sub_groups)
             else:
-                values[token_name] = self._nodes[token_name].parse(token_groups)
+                values[token_name] = self._nodes[token_name].parse(sub_groups[""])
 
         return values
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import collections
 import re
 from typing import Any
 from typing import ClassVar
@@ -16,7 +17,6 @@ from typing_extensions import override
 
 from regma.chain import Chain
 from regma.chain import _match_groups
-from regma.chain import _nest_dict
 from regma.error import DefinitionError
 from regma.field import AbstractField
 from regma.field import FieldNode
@@ -57,6 +57,28 @@ def _validate_field_name(model_cls: ModelMeta) -> None:
             raise DefinitionError(msg)
 
 
+def _nest_dict(data: dict[str, Any]) -> dict[str, Any]:
+    """Return the given dictionary keyed by dotted paths as nested dictionaries.
+
+    The keys keep the order of their first paths.
+    """
+    nested_data: dict[str, Any] = {}
+    data_by_parent: dict[str, dict[str, Any]] = collections.defaultdict(dict)
+    for path, value in data.items():
+        parent, _, sub_path = path.partition(".")
+        if sub_path:
+            data_by_parent[parent][sub_path] = value
+            nested_data.setdefault(parent, None)
+        else:
+            nested_data[path] = value
+
+    # The paths through a key take over a value given to the key itself
+    for parent, sub_data in data_by_parent.items():
+        nested_data[parent] = _nest_dict(sub_data)
+
+    return nested_data
+
+
 class ModelMeta(type):
     """Validates and wires up a Model subclass at definition time.
 
@@ -66,7 +88,7 @@ class ModelMeta(type):
     3. Binds the templates declared with :func:`model_template` to the model.
     """
 
-    __field_names__: list[str]
+    __field_names__: tuple[str, ...]
     __typed_fields__: dict[str, FieldNode[AbstractField[Any]]]
     __fields__: dict[str, FieldNode[AbstractField[Any]] | type[Model]]
     __model_refs__: dict[str, type[Model]]
@@ -109,6 +131,7 @@ class ModelMeta(type):
                 __fields[attr] = bound_field
 
         cls.__fields__ = __fields
+        cls.__field_names__ = tuple(__fields)
         cls.__typed_fields__ = __bound_fields
         cls.__model_refs__ = __model_refs
 
@@ -166,29 +189,27 @@ class Model(metaclass=ModelMeta, fsm_validation=True):
 
     __dataclass_transform__: ClassVar[dict[str, Any]]
     __typed_fields__: ClassVar[dict[str, FieldNode[AbstractField[Any]]]]
+    __field_names__: ClassVar[tuple[str, ...]]
     __fields__: ClassVar[dict[str, Union[FieldNode[AbstractField[Any]], type[Model]]]]  # noqa: UP007 due to python 3.9 not supporting the | annotation
     __model_refs__: ClassVar[dict[str, type[Model]]]
     __templates__: ClassVar[dict[str, ModelTemplate[Any]]]
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:  # noqa: ANN401
         """Initialize the template model with given kwargs arguments."""
-        field_names = list(self.__fields__)
+        field_names = self.__field_names__
 
         if len(args) > len(field_names):
             msg = f"Expected at most {len(field_names)} arguments, got {len(args)}"
             raise TypeError(msg)
 
-        all_kwargs: dict[str, Any] = {}
-
-        for i, value in enumerate(args):
-            field_name = field_names[i]
-            all_kwargs[field_name] = value
-
-        for field_name, value in kwargs.items():
-            if field_name in all_kwargs:
-                msg = f"Argument '{field_name}' provided more than once"
-                raise TypeError(msg)
-            all_kwargs[field_name] = value
+        all_kwargs: dict[str, Any] = kwargs
+        if args:
+            all_kwargs = dict(zip(field_names, args, strict=False))
+            for field_name, value in kwargs.items():
+                if field_name in all_kwargs:
+                    msg = f"Argument '{field_name}' provided more than once"
+                    raise TypeError(msg)
+                all_kwargs[field_name] = value
 
         for field_name in field_names:
             if field_name in all_kwargs:
@@ -338,7 +359,7 @@ class ModelTemplateNode(AbstractTemplateNode[T_mod]):
 
     @override
     def parse(self, raw: str) -> T_mod:
-        return self._model.from_dict(_match_groups(self._regex, raw))
+        return self._model.from_flat_dict(_match_groups(self._regex, raw))
 
     @override
     def get_sub_chain(self, path: str) -> Chain:

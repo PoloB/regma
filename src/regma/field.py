@@ -140,7 +140,7 @@ class StrField(PatternField[str]):
 
     @override
     def validate(self, value: str) -> None:
-        if not re.match(self.pattern, value):
+        if not self._regex.match(value):
             msg = f"Value {value} does not match pattern {self.pattern}"
             raise ValidationError(msg)
 

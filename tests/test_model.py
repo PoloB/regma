@@ -373,6 +373,11 @@ def test_model_is_instantiable_with_kwargs() -> None:
     FooBarModel(foo="test", bar=1)
 
 
+def test_model_is_instantiable_with_args_and_kwargs() -> None:
+    """Models take positional arguments for their first fields, then keywords."""
+    assert FooBarModel("test", bar=1) == FooBarModel(foo="test", bar=1)
+
+
 def test_model_instantiation_fails_if_missing_arguments() -> None:
     """Models instantiation shall raise TypeError if missing arguments."""
     with pytest.raises(TypeError):

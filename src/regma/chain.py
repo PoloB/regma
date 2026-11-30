@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import abc
-import collections
 import re
 from typing import TYPE_CHECKING
 from typing import Any
 from typing import Generic
+from typing import NamedTuple
 from typing import TypeVar
 
 from typing_extensions import override
@@ -62,23 +62,11 @@ class Reference:
         return self._target.format(owner.get_value(value, self._path))
 
 
-class RefSep:
+class RefSep(NamedTuple):
     """A reference followed by a separator."""
 
-    def __init__(self, reference: Reference, suffix: str) -> None:
-        """Initialize the field separator."""
-        self._reference = reference
-        self._suffix = suffix
-
-    @property
-    def reference(self) -> Reference:
-        """Return the reference."""
-        return self._reference
-
-    @property
-    def suffix(self) -> str:
-        """Return the suffix."""
-        return self._suffix
+    reference: Reference
+    suffix: str
 
 
 T_walk_value = TypeVar("T_walk_value", bound=Any)
@@ -103,7 +91,6 @@ class RegexBuilder(ChainVisitor[str]):
     def __init__(self) -> None:
         """Initialize the default regex builder."""
         self._seen_group_names: set[str] = set()
-        self._regexes: list[str] = []
 
     @override
     def walk(self, chain: Chain) -> str:
@@ -129,30 +116,8 @@ class RegexBuilder(ChainVisitor[str]):
         return "".join(regexes)
 
 
-def _nest_dict(data: dict[str, Any]) -> dict[str, Any]:
-    """Return the given dictionary keyed by dotted paths as nested dictionaries.
-
-    The keys keep the order of their first paths.
-    """
-    nested_data: dict[str, Any] = {}
-    data_by_parent: dict[str, dict[str, Any]] = collections.defaultdict(dict)
-    for path, value in data.items():
-        parent, _, sub_path = path.partition(".")
-        if sub_path:
-            data_by_parent[parent][sub_path] = value
-            nested_data.setdefault(parent, None)
-        else:
-            nested_data[path] = value
-
-    # The paths through a key take over a value given to the key itself
-    for parent, sub_data in data_by_parent.items():
-        nested_data[parent] = _nest_dict(sub_data)
-
-    return nested_data
-
-
-def _match_groups(regex: re.Pattern[str], raw: str) -> dict[str, Any]:
-    """Return the strings which the groups of the regex match, nested by token.
+def _match_groups(regex: re.Pattern[str], raw: str) -> dict[str, str]:
+    """Return the strings which the groups of the regex match, by dotted path.
 
     Raises:
         ParseError: the regex does not match the string.
@@ -163,11 +128,10 @@ def _match_groups(regex: re.Pattern[str], raw: str) -> dict[str, Any]:
         raise ParseError(msg)
 
     # The regex groups are named after the reference paths, with __ in place of dots
-    groups = {
+    return {
         group_name.replace("__", "."): value
         for group_name, value in data.groupdict().items()
     }
-    return _nest_dict(groups)
 
 
 def _get_reference(tokens: dict[str, AnyNode], path: str) -> Reference:
@@ -290,5 +254,8 @@ class Chain:
         the paths of its references start from.
         """
         return self._prefix + "".join(
-            f"{n.reference.format(value, owner)}{n.suffix}" for n in self._ref_seps
+            [
+                f"{reference.format(value, owner)}{suffix}"
+                for reference, suffix in self._ref_seps
+            ]
         )
