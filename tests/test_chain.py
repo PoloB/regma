@@ -5,8 +5,7 @@ from __future__ import annotations
 import pytest
 
 from regma.chain import Chain
-from regma.chain import Reference
-from regma.chain import RefSep
+from regma.chain import NodeReference
 from regma.error import DefinitionError
 from regma.field import FieldNode
 from regma.field import StrField
@@ -20,48 +19,26 @@ def bound_field() -> FieldNode[str]:
 
 
 @pytest.fixture
-def reference(bound_field: FieldNode[str]) -> Reference:
-    """Return bound field used for reference testing."""
-    return Reference("reference", bound_field)
-
-
-def test_reference_init(bound_field: FieldNode[str]) -> None:
-    """Test the reference object initialize properly."""
-    reference = Reference("other", bound_field)
-    assert reference.target is bound_field
-    assert reference.path == "other"
-
-
-def test_reference_regex(reference: Reference) -> None:
-    """Reference shall return expected regex."""
-    assert reference.to_regex() == ".+"
-
-
-@pytest.fixture
 def owner() -> TemplateNode:
     """Return the node of a template whose value holds the reference."""
     return TemplateNode("{reference}", reference=StrField(".+"))
 
 
-def test_reference_format(reference: Reference, owner: TemplateNode) -> None:
-    """Reference shall return expected format from the value of its owner."""
-    assert reference.format({"reference": "value"}, owner) == "value"
-
-
-def test_ref_sep_init(reference: Reference) -> None:
+def test_ref_sep_init(bound_field: FieldNode[str]) -> None:
     """Test the RefSep object initialize properly."""
-    ref_sep = RefSep(reference, "end")
-    assert ref_sep.reference is reference
+    ref_sep = NodeReference("other", bound_field, "end")
+    assert ref_sep.path == "other"
+    assert ref_sep.target is bound_field
     assert ref_sep.suffix == "end"
 
 
 @pytest.fixture
-def ref_sep(reference: Reference) -> RefSep:
+def ref_sep(bound_field: FieldNode[str]) -> NodeReference:
     """Create ref sep object for testing."""
-    return RefSep(reference, "end")
+    return NodeReference("reference", bound_field, "end")
 
 
-def test_chain_init(ref_sep: RefSep) -> None:
+def test_chain_init(ref_sep: NodeReference) -> None:
     """Chain shall initialize as expected."""
     chain = Chain("test", [ref_sep])
     assert chain.start_prefix == "test"
@@ -69,7 +46,7 @@ def test_chain_init(ref_sep: RefSep) -> None:
 
 
 @pytest.fixture
-def chain(ref_sep: RefSep) -> Chain:
+def chain(ref_sep: NodeReference) -> Chain:
     """Return chain object for testing."""
     return Chain("start", [ref_sep])
 
@@ -79,9 +56,9 @@ def test_chain_regex(chain: Chain) -> None:
     assert chain.to_regex() == r"start(?P<reference>.+)end"
 
 
-def test_chain_use_back_reference(reference: Reference) -> None:
+def test_chain_use_back_reference(ref_sep: NodeReference) -> None:
     """Test a chain construct the regex with a back name when reusing reference."""
-    chain = Chain("start", [RefSep(reference, "end"), RefSep(reference, "end")])
+    chain = Chain("start", [ref_sep, ref_sep])
     assert chain.to_regex() == r"start(?P<reference>.+)end(?P=reference)end"
 
 

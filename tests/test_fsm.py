@@ -8,7 +8,6 @@ import pytest
 from regma import Template
 from regma import string
 from regma.chain import Chain
-from regma.chain import Reference
 from regma.error import ValidityError
 from regma.field import FieldNode
 from regma.field import StrField
@@ -37,8 +36,7 @@ def test_fsm_builder_cache() -> None:
     """Verify the cache of fsm builder is working."""
     fsm_cache = FsmRegexCache()
     fsm_builder = FsmBuilder(fsm_cache)
-    field = Reference("test", FieldNode(StrField(".+")))
-    regex = field.to_regex()
+    regex = FieldNode(StrField(".+")).to_regex()
     fsm = fsm_builder.build_fsm(regex)
     assert isinstance(fsm, greenery.Fsm)
     assert fsm_cache.get_fsm(regex) is fsm

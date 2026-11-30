@@ -21,8 +21,7 @@ if TYPE_CHECKING:
     from collections.abc import Iterator
 
     from regma.chain import Chain
-    from regma.chain import Reference
-    from regma.chain import RefSep
+    from regma.chain import NodeReference
     from regma.model import Model
     from regma.template import AbstractTemplate
 
@@ -203,13 +202,13 @@ def _generate_example(fsm: greenery.Fsm) -> str:
 class FsmFieldNode:
     """A finite state machine object corresponding to a template field."""
 
-    field_sep: RefSep
+    field_sep: NodeReference
     fsm: greenery.Fsm
 
     @property
     def path(self) -> str:
         """Return the path of the field reference."""
-        return self.field_sep.reference.path
+        return self.field_sep.path
 
     @property
     def separator(self) -> str:
@@ -345,14 +344,13 @@ class ReuseInspector(ChainVisitor[None]):
     @override
     def walk(self, chain: Chain) -> None:
         for ref_sep in chain.iter_field_seps():
-            reference = ref_sep.reference
-            if reference.path in self._seen_paths:
-                self._is_reused[reference.path] = True
+            if ref_sep.path in self._seen_paths:
+                self._is_reused[ref_sep.path] = True
                 continue
 
-            self._seen_paths.add(reference.path)
-            self._is_reused[reference.path] = False
-            sub_chain = reference.target.get_sub_chain(reference.path)
+            self._seen_paths.add(ref_sep.path)
+            self._is_reused[ref_sep.path] = False
+            sub_chain = ref_sep.target.get_sub_chain(ref_sep.path)
 
             if sub_chain is not None:
                 self.walk(sub_chain)
@@ -372,22 +370,22 @@ def compute_collision(chain: Chain, fsm_builder: FsmBuilder) -> CollisionResult:
     reuse_inspector = ReuseInspector()
     reuse_inspector.walk(chain)
 
-    # Create frontiers between FieldReference
-    # We skip any frontier that has a static fsm node
+    # Create frontiers between consecutive references, except next to a reference
+    # used more than once
     frontier_nodes: list[tuple[FsmFieldNode, FsmFieldNode]] = []
 
     for k, left_field_sep in enumerate(field_seps[:-1]):
         right_field_sep = field_seps[k + 1]
 
-        if reuse_inspector.is_reused(
-            left_field_sep.reference.path
-        ) or reuse_inspector.is_reused(right_field_sep.reference.path):
+        if reuse_inspector.is_reused(left_field_sep.path) or reuse_inspector.is_reused(
+            right_field_sep.path
+        ):
             continue
 
         # Compute the fsm of the field only to get better cache hits
-        left_field_fsm = fsm_builder.build_fsm(left_field_sep.reference.to_regex())
+        left_field_fsm = fsm_builder.build_fsm(left_field_sep.target.to_regex())
         left_sep_fsm = fsm_builder.build_fsm(left_field_sep.suffix)
-        right_field_fsm = fsm_builder.build_fsm(right_field_sep.reference.to_regex())
+        right_field_fsm = fsm_builder.build_fsm(right_field_sep.target.to_regex())
         right_sep_fsm = fsm_builder.build_fsm(right_field_sep.suffix)
         left_node = FsmFieldNode(left_field_sep, left_field_fsm + left_sep_fsm)
         right_node = FsmFieldNode(right_field_sep, right_field_fsm + right_sep_fsm)
@@ -472,11 +470,11 @@ def validate_template_has_no_empty_token(
     fsm_builder: FsmBuilder, template: AbstractTemplate[Any]
 ) -> None:
     """Validate the template model."""
-    empty_fields: list[Reference] = []
+    empty_fields: list[NodeReference] = []
     for field_sep in template.get_node().to_chain().iter_field_seps():
-        field_fsm = fsm_builder.build_fsm(field_sep.reference.to_regex())
+        field_fsm = fsm_builder.build_fsm(field_sep.target.to_regex())
         if field_fsm.initial in field_fsm.finals:
-            empty_fields.append(field_sep.reference)
+            empty_fields.append(field_sep)
 
     if not empty_fields:
         return

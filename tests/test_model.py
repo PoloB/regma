@@ -89,7 +89,7 @@ def test_sep_fields_are_extracted_correctly() -> None:
     assert template.get_node().to_chain().start_prefix == "sep"
     field_seps = list(template.get_node().to_chain().iter_field_seps())
     assert len(field_seps) == 1
-    assert field_seps[0].reference.path == "test"
+    assert field_seps[0].path == "test"
     assert field_seps[0].suffix == "other"
     assert template.regex.pattern == r"sep(?P<test>\w+)other"
 
@@ -205,7 +205,7 @@ def test_model_template_stands_for_its_model() -> None:
     """The references of a model template shall go through the path of its model."""
     sub_chain = AssetModel.folder.get_node().get_sub_chain("asset.folder")
 
-    assert [ref_sep.reference.path for ref_sep in sub_chain.iter_field_seps()] == [
+    assert [ref_sep.path for ref_sep in sub_chain.iter_field_seps()] == [
         "asset.project.folder",
         "asset.type",
         "asset.code",
@@ -581,7 +581,7 @@ def test_declared_template_can_use_template_of_sub_model() -> None:
     assert AssetModel.folder.get_node().get_pattern() == "{project.folder}/{type}/{code}"
     # The template of the sub-model is kept as a token, matching the sub-model fields
     assert [
-        ref_sep.reference.path
+        ref_sep.path
         for ref_sep in AssetModel.folder.get_node().to_chain().iter_field_seps()
     ] == ["project.folder", "type", "code"]
     assert AssetModel.folder.regex.pattern == (

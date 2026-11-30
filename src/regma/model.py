@@ -204,7 +204,7 @@ class Model(metaclass=ModelMeta, fsm_validation=True):
 
         all_kwargs: dict[str, Any] = kwargs
         if args:
-            all_kwargs = dict(zip(field_names, args, strict=False))
+            all_kwargs = dict(zip(field_names, args))  # noqa: B905 due to python 3.9 not supporting zip strict
             for field_name, value in kwargs.items():
                 if field_name in all_kwargs:
                     msg = f"Argument '{field_name}' provided more than once"

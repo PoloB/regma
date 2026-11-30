@@ -84,7 +84,7 @@ def _check_missing_fields(
         [""]
         if "" in models
         else {
-            ref_sep.reference.path.partition(".")[0]
+            ref_sep.path.partition(".")[0]
             for ref_sep in template.to_chain().iter_field_seps()
         }
     )

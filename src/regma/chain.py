@@ -23,49 +23,16 @@ if TYPE_CHECKING:
     from regma.template import AbstractTemplateNode
 
 
-class Reference:
-    """A referenced element in a chain construction."""
+class NodeReference(NamedTuple):
+    """A reference to a node, followed by a separator.
 
-    def __init__(self, path: str, target: AnyNode) -> None:
-        """Initialize Reference object."""
-        self._path = path
-        self._target = target
+    The path is the dotted path written in the pattern, starting with the name of a
+    token given to the template construction. The target is the node of the field or
+    template which the path reaches from these tokens.
+    """
 
-    @property
-    def path(self) -> str:
-        """Return the path of the reference.
-
-        It is the dotted path written in the pattern, starting with the name of a token
-        given to the template construction.
-        """
-        return self._path
-
-    @property
-    def target(self) -> AnyNode:
-        """Return the referenced node.
-
-        It is the node of the field or template which the path reaches from the tokens
-        given to the template construction.
-        """
-        return self._target
-
-    def to_regex(self) -> str:
-        """Return the reference as a regex."""
-        return self._target.to_regex()
-
-    def format(self, value: object, owner: AbstractTemplateNode[Any]) -> str:
-        """Return the formatted value for the reference.
-
-        The value is the one of the owner of the reference: the node of the template
-        whose chain holds the reference, which its path starts from.
-        """
-        return self._target.format(owner.get_value(value, self._path))
-
-
-class RefSep(NamedTuple):
-    """A reference followed by a separator."""
-
-    reference: Reference
+    path: str
+    target: AnyNode
     suffix: str
 
 
@@ -96,22 +63,21 @@ class RegexBuilder(ChainVisitor[str]):
     def walk(self, chain: Chain) -> str:
 
         regexes = [re.escape(chain.start_prefix)]
-        for ref_sep in chain.iter_field_seps():
-            reference = ref_sep.reference
-            group_name = reference.path.replace(".", "__")
+        for path, target, suffix in chain.iter_field_seps():
+            group_name = path.replace(".", "__")
             if group_name in self._seen_group_names:
                 regexes.append(f"(?P={group_name})")
-                regexes.append(re.escape(ref_sep.suffix))
+                regexes.append(re.escape(suffix))
                 continue
 
             self._seen_group_names.add(group_name)
-            sub_chain = reference.target.get_sub_chain(reference.path)
+            sub_chain = target.get_sub_chain(path)
 
             sub_regex = (
-                self.walk(sub_chain) if sub_chain is not None else reference.to_regex()
+                self.walk(sub_chain) if sub_chain is not None else target.to_regex()
             )
             regexes.append(rf"(?P<{group_name}>{sub_regex})")
-            regexes.append(re.escape(ref_sep.suffix))
+            regexes.append(re.escape(suffix))
 
         return "".join(regexes)
 
@@ -134,8 +100,8 @@ def _match_groups(regex: re.Pattern[str], raw: str) -> dict[str, str]:
     }
 
 
-def _get_reference(tokens: dict[str, AnyNode], path: str) -> Reference:
-    """Return the reference of the token of the given path.
+def _get_target(tokens: dict[str, AnyNode], path: str) -> AnyNode:
+    """Return the node which the token of the given path reaches.
 
     The tokens hold nodes by path, such as the fields and templates of a model by their
     dotted paths. No path goes through a token to reach the nodes it holds.
@@ -151,7 +117,7 @@ def _get_reference(tokens: dict[str, AnyNode], path: str) -> Reference:
         raise DefinitionError(message)
 
     if path in tokens:
-        return Reference(path, tokens[path])
+        return tokens[path]
 
     token_name, _, sub_path = path.partition(".")
     if token_name in tokens:
@@ -171,11 +137,6 @@ class Chain:
     """Ordered sequence of template nodes."""
 
     @classmethod
-    def empty(cls) -> Chain:
-        """Return an empty chain."""
-        return cls("", [])
-
-    @classmethod
     def from_pattern(cls, pattern: str, /, **kwargs: AnyNode) -> Chain:
         """Return a chain constructed from the given pattern.
 
@@ -183,63 +144,44 @@ class Chain:
             DefinitionError: the pattern has no token, or the chain is not constructed
                 properly.
         """
-        token_re = Delimiter.CURLY.token_re()
+        # The token regex captures the paths, which the split puts between separators
+        prefix, *parts = Delimiter.CURLY.token_re().split(pattern)
         # Without tokens, a pattern only matches itself and has no purpose
-        if not token_re.search(pattern):
+        if not parts:
             msg = f"Pattern {pattern!r} has no token"
             raise DefinitionError(msg)
 
-        chain = Chain.empty()
-        cursor = 0
+        return cls(
+            prefix,
+            [
+                NodeReference(
+                    parts[index], _get_target(kwargs, parts[index]), parts[index + 1]
+                )
+                for index in range(0, len(parts), 2)
+            ],
+        )
 
-        for m in token_re.finditer(pattern):
-            start, end = m.span()
-            path: str = m.group(1)
-            chain.append_separator(pattern[cursor:start])
-
-            reference = _get_reference(kwargs, path)
-            chain.append_reference(reference)
-            cursor = end
-
-        chain.append_separator(pattern[cursor:])
-        return chain
-
-    def __init__(self, start_separator: str, field_seps: list[RefSep]) -> None:
+    def __init__(self, start_separator: str, field_seps: list[NodeReference]) -> None:
         """Initialize the chain."""
         self._prefix = start_separator
         self._ref_seps = field_seps
 
     def through_path(self, path: str) -> Chain:
         """Return a new chain where all the references go through the given path."""
-        new_ref_seps: list[RefSep] = []
-        for field_sep in self._ref_seps:
-            new_ref = Reference(
-                f"{path}.{field_sep.reference.path}", field_sep.reference.target
-            )
-            new_ref_seps.append(RefSep(new_ref, field_sep.suffix))
-
-        return self.__class__(self._prefix, new_ref_seps)
-
-    def append_reference(self, reference: Reference) -> None:
-        """Append the given reference to the chain."""
-        self._ref_seps.append(RefSep(reference, ""))
-
-    def append_separator(self, separator: str) -> None:
-        """Add the string to the end of the chain."""
-        if not self._ref_seps:
-            self._prefix = self._prefix + separator
-        else:
-            last_field_sep = self._ref_seps[-1]
-            self._ref_seps[-1] = RefSep(
-                last_field_sep.reference, last_field_sep.suffix + separator
-            )
+        return self.__class__(
+            self._prefix,
+            [
+                NodeReference(f"{path}.{ref_path}", target, suffix)
+                for ref_path, target, suffix in self._ref_seps
+            ],
+        )
 
     @property
     def start_prefix(self) -> str:
         """Return the first prefix of the chain."""
         return self._prefix
 
-    def iter_field_seps(self) -> Iterator[RefSep]:
+    def iter_field_seps(self) -> Iterator[NodeReference]:
         """Return the ordered sequence of template nodes."""
         yield from self._ref_seps
 
@@ -255,7 +197,7 @@ class Chain:
         """
         return self._prefix + "".join(
             [
-                f"{reference.format(value, owner)}{suffix}"
-                for reference, suffix in self._ref_seps
+                f"{target.format(owner.get_value(value, path))}{suffix}"
+                for path, target, suffix in self._ref_seps
             ]
         )

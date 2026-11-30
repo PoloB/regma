@@ -181,8 +181,7 @@ def test_template_model_token_reaches_declared_templates() -> None:
 
     # The declared templates are kept as tokens of the template
     assert [
-        ref_sep.reference.path
-        for ref_sep in template.get_node().to_chain().iter_field_seps()
+        ref_sep.path for ref_sep in template.get_node().to_chain().iter_field_seps()
     ] == ["variant.folder", "variant.asset.name", "variant.code"]
     assert template.format({"variant": variant}) == (
         "/root/chr/toto/variant_red/chr_toto_red"
