@@ -13,6 +13,7 @@ from typing_extensions import override
 
 from regma.chain import Chain
 from regma.chain import _match_groups
+from regma.core import Delimiter
 from regma.core import Node
 from regma.error import DefinitionError
 from regma.field import AbstractField
@@ -172,9 +173,15 @@ class TemplateNode(AbstractTemplateNode[dict[str, Any]]):
     """
 
     def __init__(
-        self, pattern: str, /, **tokens: AbstractField[Any] | Template | type[Model]
+        self,
+        pattern: str,
+        delimiter: Delimiter = Delimiter.CURLY,
+        /,
+        **tokens: AbstractField[Any] | Template | type[Model],
     ) -> None:
         """Initialize the node from the pattern and the definitions of the tokens.
+
+        The delimiter surrounds the tokens of the pattern.
 
         Raises:
             DefinitionError: the pattern has no token, a token of the pattern reaches no
@@ -198,7 +205,7 @@ class TemplateNode(AbstractTemplateNode[dict[str, Any]]):
                 self._models[token_name] = token
                 self._nodes.update(_iter_model_nodes(token, f"{token_name}."))
 
-        self._chain = Chain.from_pattern(pattern, **self._nodes)
+        self._chain = Chain.from_pattern(pattern, delimiter, **self._nodes)
         self._regex = re.compile(self._chain.to_regex())
         _check_missing_fields(self, self._models)
 
@@ -274,10 +281,25 @@ class Template(AbstractTemplate[dict[str, Any]]):
     A template token is used whole: dotted tokens only reach the elements of a model. A
     template declared on a model is reached through the model, so it is not a token.
     The values only hold the tokens of the pattern, the other tokens are ignored.
+
+    The tokens are written between curly braces, or between the delimiters given by the
+    __delimiter__ keyword, as in this template matching the same strings:
+
+    Template(
+        "<asset.path>/<task>",
+        __delimiter__=Delimiter.ANGLE,
+        asset=Asset,
+        task=string("[a-z]+"),
+    )
     """
 
     def __init__(
-        self, pattern: str, /, **tokens: AbstractField[Any] | Template | type[Model]
+        self,
+        pattern: str,
+        /,
+        *,
+        __delimiter__: Delimiter = Delimiter.CURLY,
+        **tokens: AbstractField[Any] | Template | type[Model],
     ) -> None:
         """Initialize the template from its pattern and the definitions of its tokens.
 
@@ -286,7 +308,7 @@ class Template(AbstractTemplate[dict[str, Any]]):
                 field or template, or the pattern does not reference all the fields of a
                 model token.
         """
-        self._node = TemplateNode(pattern, **tokens)
+        self._node = TemplateNode(pattern, __delimiter__, **tokens)
 
     @override
     def get_node(self) -> TemplateNode:

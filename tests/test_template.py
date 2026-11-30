@@ -5,6 +5,7 @@ from typing import Any
 import pytest
 
 from regma import DefinitionError
+from regma import Delimiter
 from regma import FormatError
 from regma import Model
 from regma import ParseError
@@ -146,6 +147,44 @@ def test_template_parses_values_of_nested_templates() -> None:
     assert template.format(value) == "1/2/chr_toto"
 
 
+def test_template_uses_given_delimiter() -> None:
+    """The tokens shall be written between the delimiters given to the template.
+
+    The other delimiters are separators, and the templates it uses keep their own.
+    """
+    template = Template(
+        "{<asset.name>}/[<task>]",
+        __delimiter__=Delimiter.ANGLE,
+        asset=AssetModel,
+        task=string(r"[a-z]+"),
+    )
+    value = {"asset": AssetModel("chr", "toto"), "task": "rig"}
+
+    assert template.parse("{chr_toto}/[rig]") == value
+    assert template.format(value) == "{chr_toto}/[rig]"
+
+
+def test_template_tokens_can_take_the_names_of_its_parameters() -> None:
+    """The tokens shall not clash with the parameters taken along with them.
+
+    The template, its node and its chain take these parameters positionally, apart
+    from __delimiter__, whose underscores no token name can have.
+    """
+    word = string(r"[a-z]+")
+    template = Template(
+        "<self>/<cls>/<pattern>/<delimiter>",
+        __delimiter__=Delimiter.ANGLE,
+        self=word,
+        cls=word,
+        pattern=word,
+        delimiter=word,
+    )
+    value = {"self": "a", "cls": "b", "pattern": "c", "delimiter": "d"}
+
+    assert template.parse("a/b/c/d") == value
+    assert template.format(value) == "a/b/c/d"
+
+
 def test_template_fails_reaching_tokens_of_template_token() -> None:
     """A template token is used whole, so dotted tokens cannot reach its tokens."""
     with pytest.raises(DefinitionError, match="'t' has no 'b'"):
@@ -239,10 +278,10 @@ def test_template_validates_model_values() -> None:
 
 def test_template_fails_referencing_whole_model() -> None:
     """A model has no pattern of its own, so a token cannot be the whole model."""
-    with pytest.raises(DefinitionError, match=r"Token \{asset\} reaches no field"):
+    with pytest.raises(DefinitionError, match="Token 'asset' reaches no field"):
         Template("{asset}", asset=AssetModel)
 
-    with pytest.raises(DefinitionError, match=r"Token \{variant\.asset\} reaches no"):
+    with pytest.raises(DefinitionError, match=r"Token 'variant\.asset' reaches no"):
         Template("{variant.asset}/{variant.code}", variant=VariantModel)
 
 

@@ -126,7 +126,7 @@ def _get_target(tokens: dict[str, AnyNode], path: str) -> AnyNode:
 
     # A path holding nodes without being one, such as a model, matches nothing itself
     if any(other_path.startswith(f"{token_name}.") for other_path in tokens):
-        msg = f"Token {{{path}}} reaches no field or template"
+        msg = f"Token {path!r} reaches no field or template"
         raise DefinitionError(msg)
 
     msg = f"No element {token_name!r} provided to template"
@@ -137,15 +137,19 @@ class Chain:
     """Ordered sequence of template nodes."""
 
     @classmethod
-    def from_pattern(cls, pattern: str, /, **kwargs: AnyNode) -> Chain:
+    def from_pattern(
+        cls, pattern: str, delimiter: Delimiter = Delimiter.CURLY, /, **kwargs: AnyNode
+    ) -> Chain:
         """Return a chain constructed from the given pattern.
+
+        The delimiter surrounds the tokens of the pattern.
 
         Raises:
             DefinitionError: the pattern has no token, or the chain is not constructed
                 properly.
         """
         # The token regex captures the paths, which the split puts between separators
-        prefix, *parts = Delimiter.CURLY.token_re().split(pattern)
+        prefix, *parts = delimiter.token_re().split(pattern)
         # Without tokens, a pattern only matches itself and has no purpose
         if not parts:
             msg = f"Pattern {pattern!r} has no token"

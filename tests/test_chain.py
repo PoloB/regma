@@ -6,6 +6,7 @@ import pytest
 
 from regma.chain import Chain
 from regma.chain import NodeReference
+from regma.core import Delimiter
 from regma.error import DefinitionError
 from regma.field import FieldNode
 from regma.field import StrField
@@ -76,6 +77,24 @@ def test_chain_use_back_reference_on_nested_nodes(nested_chain: Chain) -> None:
     assert nested_chain.to_regex() == (
         r"(?P<chain1>(?P<chain1__field1>.+)_(?P<chain1__field2>\w+))/(?P=chain1)"
     )
+
+
+@pytest.mark.parametrize(
+    ("delimiter", "pattern", "suffix"),
+    [
+        (Delimiter.CURLY, "start{field}<x>[x]", "<x>[x]"),
+        (Delimiter.ANGLE, "start<field>{x}[x]", "{x}[x]"),
+        (Delimiter.SQUARE, "start[field]{x}<x>", "{x}<x>"),
+    ],
+)
+def test_chain_from_pattern_uses_delimiter(
+    delimiter: Delimiter, pattern: str, suffix: str, bound_field: FieldNode[str]
+) -> None:
+    """The delimiter shall surround the tokens, the other ones being separators."""
+    chain = Chain.from_pattern(pattern, delimiter, field=bound_field)
+
+    assert chain.start_prefix == "start"
+    assert list(chain.iter_field_seps()) == [NodeReference("field", bound_field, suffix)]
 
 
 def test_chain_from_pattern_fails_with_no_attribute(bound_field: FieldNode[str]) -> None:

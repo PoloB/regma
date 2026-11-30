@@ -17,6 +17,7 @@ from typing_extensions import override
 
 from regma.chain import Chain
 from regma.chain import _match_groups
+from regma.core import Delimiter
 from regma.error import DefinitionError
 from regma.field import AbstractField
 from regma.field import FieldNode
@@ -149,7 +150,9 @@ class ModelMeta(type):
         for attr, declaration in declarations.items():
             try:
                 cls.__templates__[attr] = ModelTemplate(
-                    cast("type[Model]", cls), declaration.pattern
+                    cast("type[Model]", cls),
+                    declaration.pattern,
+                    __delimiter__=declaration.delimiter,
                 )
             except DefinitionError as e:
                 msg = f"{name}.{attr}: {e}"
@@ -194,7 +197,7 @@ class Model(metaclass=ModelMeta, fsm_validation=True):
     __model_refs__: ClassVar[dict[str, type[Model]]]
     __templates__: ClassVar[dict[str, ModelTemplate[Any]]]
 
-    def __init__(self, *args: Any, **kwargs: Any) -> None:  # noqa: ANN401
+    def __init__(self, /, *args: Any, **kwargs: Any) -> None:  # noqa: ANN401
         """Initialize the template model with given kwargs arguments."""
         field_names = self.__field_names__
 
@@ -324,8 +327,15 @@ class ModelTemplateNode(AbstractTemplateNode[T_mod]):
     the path of the model, and its value is the instance of the model.
     """
 
-    def __init__(self, model_cls: type[T_mod], pattern: str) -> None:
+    def __init__(
+        self,
+        model_cls: type[T_mod],
+        pattern: str,
+        delimiter: Delimiter = Delimiter.CURLY,
+    ) -> None:
         """Initialize the node from the fields and declared templates of the model.
+
+        The delimiter surrounds the tokens of the pattern.
 
         Raises:
             DefinitionError: the pattern has no token, a token is not a model field or
@@ -334,7 +344,7 @@ class ModelTemplateNode(AbstractTemplateNode[T_mod]):
         self._model = model_cls
         self._pattern = pattern
         self._chain = Chain.from_pattern(
-            pattern, **dict(_iter_model_nodes(model_cls, ""))
+            pattern, delimiter, **dict(_iter_model_nodes(model_cls, ""))
         )
         self._regex = re.compile(self._chain.to_regex())
         # The model builds the whole value of the template
@@ -391,18 +401,31 @@ class ModelTemplate(AbstractTemplate[T_mod]):
 
     template = ModelTemplate(AssetFile, "/{asset.type}/{asset.code}_{version}")
 
+    The tokens are written between curly braces, or between the delimiters given by the
+    __delimiter__ keyword:
+
+    ModelTemplate(
+        AssetFile, "/<asset.type>/<asset.code>_<version>", __delimiter__=Delimiter.ANGLE
+    )
+
     A model template is not a token of other templates. They reach it through its model
     instead.
     """
 
-    def __init__(self, model_cls: type[T_mod], pattern: str) -> None:
+    def __init__(
+        self,
+        model_cls: type[T_mod],
+        pattern: str,
+        *,
+        __delimiter__: Delimiter = Delimiter.CURLY,
+    ) -> None:
         """Initialize the template from the fields and declared templates of the model.
 
         Raises:
             DefinitionError: the pattern has no token, a token is not a model field or
                 declared template, or a field has no token.
         """
-        self._node = ModelTemplateNode(model_cls, pattern)
+        self._node = ModelTemplateNode(model_cls, pattern, __delimiter__)
 
     @override
     def get_node(self) -> ModelTemplateNode[T_mod]:
@@ -412,15 +435,21 @@ class ModelTemplate(AbstractTemplate[T_mod]):
 class ModelTemplateDescriptor:
     """Declaration of a template in the body of the model it works on."""
 
-    def __init__(self, pattern: str) -> None:
-        """Initialize the declaration with the pattern of the template."""
+    def __init__(self, pattern: str, delimiter: Delimiter = Delimiter.CURLY) -> None:
+        """Initialize the declaration with the pattern and delimiter of the template."""
         self._pattern = pattern
+        self._delimiter = delimiter
         self._template_name = ""
 
     @property
     def pattern(self) -> str:
         """Return the pattern of the declared template."""
         return self._pattern
+
+    @property
+    def delimiter(self) -> Delimiter:
+        """Return the delimiter surrounding the tokens of the pattern."""
+        return self._delimiter
 
     def __set_name__(self, owner: type[Model], name: str) -> None:
         """Keep the attribute name, the model metaclass binds the template."""
@@ -431,8 +460,13 @@ class ModelTemplateDescriptor:
         return owner.__templates__[self._template_name]
 
 
-def model_template(pattern: str) -> ModelTemplateDescriptor:
+def model_template(
+    pattern: str, *, __delimiter__: Delimiter = Delimiter.CURLY
+) -> ModelTemplateDescriptor:
     """Declare a template in the body of the model it works on.
+
+    The tokens are written between curly braces, or between the delimiters given by the
+    __delimiter__ keyword, as for :class:`ModelTemplate`.
 
     The template is reached from the model or its instances. Other templates can use
     it through its name, prefixed by the path of the sub-model declaring it:
@@ -448,4 +482,4 @@ def model_template(pattern: str) -> ModelTemplateDescriptor:
 
     Asset.folder.parse("/root/foo/bar")  # Asset(Project("foo"), "bar")
     """
-    return ModelTemplateDescriptor(pattern)
+    return ModelTemplateDescriptor(pattern, __delimiter__)

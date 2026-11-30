@@ -3,6 +3,7 @@
 import pytest
 
 from regma import DefinitionError
+from regma import Delimiter
 from regma import FormatError
 from regma import Model
 from regma import ModelTemplate
@@ -378,6 +379,18 @@ def test_model_is_instantiable_with_args_and_kwargs() -> None:
     assert FooBarModel("test", bar=1) == FooBarModel(foo="test", bar=1)
 
 
+def test_model_field_can_be_named_self() -> None:
+    """A field named self shall not clash with the instance given to __init__."""
+
+    class TestModel(Model):
+        self: str = string(r"[a-z]+")
+
+    test = TestModel(self="a")
+
+    assert test.self == "a"
+    assert ModelTemplate(TestModel, "{self}").parse("a") == test
+
+
 def test_model_instantiation_fails_if_missing_arguments() -> None:
     """Models instantiation shall raise TypeError if missing arguments."""
     with pytest.raises(TypeError):
@@ -553,6 +566,34 @@ def test_model_format_fail_raises_format_error() -> None:
         ModelTemplate(TestModel, "{value}").format(TestModel(6))
 
 
+def test_model_template_uses_given_delimiter() -> None:
+    """The tokens shall be written between the delimiters given to the template."""
+    template = ModelTemplate(
+        FooBarModel, "<foo>_{bar}_<bar>", __delimiter__=Delimiter.ANGLE
+    )
+    foo_bar = FooBarModel("foo", 2)
+
+    assert template.format(foo_bar) == "foo_{bar}_2"
+    assert template.parse("foo_{bar}_2") == foo_bar
+
+
+def test_model_fields_can_take_the_names_of_template_parameters() -> None:
+    """The fields shall not clash with the chain parameters next to their nodes."""
+
+    class TestModel(Model):
+        cls: str = string(r"[a-z]+")
+        pattern: str = string(r"[a-z]+")
+        delimiter: str = string(r"[a-z]+")
+        folder = model_template(
+            "<cls>/<pattern>/<delimiter>", __delimiter__=Delimiter.ANGLE
+        )
+
+    test = TestModel("a", "b", "c")
+
+    assert TestModel.folder.parse("a/b/c") == test
+    assert TestModel.folder.format(test) == "a/b/c"
+
+
 def test_model_repr() -> None:
     """Models shall return a string when using repr."""
     assert isinstance(repr(ComplexModel(FooBarModel("foo", 2), "foo", 1)), str)
@@ -649,6 +690,20 @@ def test_declared_template_can_only_use_templates_declared_before_it() -> None:
             name: str = string(r"[a-z]+")
             first = model_template("{second}/data.json")
             second = model_template("/root/{name}")
+
+
+def test_declared_template_uses_given_delimiter() -> None:
+    """A declared template shall use its delimiter, the templates using it theirs."""
+
+    class TestModel(Model):
+        name: str = string(r"[a-z]+")
+        folder = model_template("/root/[name]", __delimiter__=Delimiter.SQUARE)
+        file = model_template("{folder}/[data].json")
+
+    test = TestModel("foo")
+
+    assert TestModel.file.format(test) == "/root/foo/[data].json"
+    assert TestModel.file.parse("/root/foo/[data].json") == test
 
 
 def test_declared_template_fails_at_model_definition() -> None:
