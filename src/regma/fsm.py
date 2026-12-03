@@ -4,20 +4,26 @@ from __future__ import annotations
 
 import collections
 import dataclasses
+import enum
 import sys
 from typing import TYPE_CHECKING
+from typing import Any
+from typing import TypeVar
 
 import greenery
+from typing_extensions import Self  # noqa: UP035
+from typing_extensions import override
 
+from regma.chain import ChainVisitor
 from regma.error import ValidityError
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
-    from regma.core import Chain
-    from regma.core import FieldReference
-    from regma.core import FieldSep
-    from regma.model import TemplateModelMeta
+    from regma.chain import Chain
+    from regma.chain import NodeReference
+    from regma.model import Model
+    from regma.template import AbstractTemplate
 
 
 def _left_reminder(fsm: greenery.Fsm) -> greenery.Fsm:
@@ -196,18 +202,18 @@ def _generate_example(fsm: greenery.Fsm) -> str:
 class FsmFieldNode:
     """A finite state machine object corresponding to a template field."""
 
-    field_sep: FieldSep
+    field_sep: NodeReference
     fsm: greenery.Fsm
 
     @property
-    def field_name(self) -> str:
-        """Return the field name."""
-        return self.field_sep.field.name
+    def path(self) -> str:
+        """Return the path of the field reference."""
+        return self.field_sep.path
 
     @property
     def separator(self) -> str:
         """Return the value of the separator."""
-        return self.field_sep.separator.value
+        return self.field_sep.suffix
 
 
 @dataclasses.dataclass(frozen=True)
@@ -219,7 +225,7 @@ class TokenExample:
 
     def get_display_string(self) -> str:
         """Return the string representation of the example."""
-        return f"{self.node.field_name}={self.example}"
+        return f"{self.node.path}={self.example}"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -236,7 +242,7 @@ class CollidingExample:
         right1 = self.option1[1]
         node1 = left1.node
         return (
-            f"{{{node1.field_name}}}{node1.separator}{{{right1.node.field_name}}} "
+            f"{{{node1.path}}}{node1.separator}{{{right1.node.path}}} "
             f"gives '{self.combined_example}' with both "
             f"({self.option1[0].get_display_string()}, "
             f"{self.option1[1].get_display_string()}) "
@@ -327,6 +333,33 @@ class CollisionResult:
                 yield decomp.generate_colliding_example()
 
 
+class ReuseInspector(ChainVisitor[None]):
+    """Builds the regex for the given chain."""
+
+    def __init__(self) -> None:
+        """Initialize the default regex builder."""
+        self._seen_paths: set[str] = set()
+        self._is_reused: dict[str, bool] = {}
+
+    @override
+    def walk(self, chain: Chain) -> None:
+        for ref_sep in chain.iter_field_seps():
+            if ref_sep.path in self._seen_paths:
+                self._is_reused[ref_sep.path] = True
+                continue
+
+            self._seen_paths.add(ref_sep.path)
+            self._is_reused[ref_sep.path] = False
+            sub_chain = ref_sep.target.get_sub_chain(ref_sep.path)
+
+            if sub_chain is not None:
+                self.walk(sub_chain)
+
+    def is_reused(self, path: str) -> bool:
+        """Return whether the reference with the given path is reused."""
+        return self._is_reused[path]
+
+
 def compute_collision(chain: Chain, fsm_builder: FsmBuilder) -> CollisionResult:
     """Compute the collision within the fsm chain."""
     field_seps = list(chain.iter_field_seps())
@@ -334,23 +367,26 @@ def compute_collision(chain: Chain, fsm_builder: FsmBuilder) -> CollisionResult:
     if not field_seps:
         return CollisionResult([])
 
-    # Create frontiers between FieldReference
-    # We skip any frontier that has a static fsm node
+    reuse_inspector = ReuseInspector()
+    reuse_inspector.walk(chain)
+
+    # Create frontiers between consecutive references, except next to a reference
+    # used more than once
     frontier_nodes: list[tuple[FsmFieldNode, FsmFieldNode]] = []
 
     for k, left_field_sep in enumerate(field_seps[:-1]):
         right_field_sep = field_seps[k + 1]
 
-        if chain.is_field_reused(left_field_sep.field) or chain.is_field_reused(
-            right_field_sep.field
+        if reuse_inspector.is_reused(left_field_sep.path) or reuse_inspector.is_reused(
+            right_field_sep.path
         ):
             continue
 
         # Compute the fsm of the field only to get better cache hits
-        left_field_fsm = fsm_builder.build_fsm(left_field_sep.field.to_regex())
-        left_sep_fsm = fsm_builder.build_fsm(left_field_sep.separator.to_regex())
-        right_field_fsm = fsm_builder.build_fsm(right_field_sep.field.to_regex())
-        right_sep_fsm = fsm_builder.build_fsm(right_field_sep.separator.to_regex())
+        left_field_fsm = fsm_builder.build_fsm(left_field_sep.target.to_regex())
+        left_sep_fsm = fsm_builder.build_fsm(left_field_sep.suffix)
+        right_field_fsm = fsm_builder.build_fsm(right_field_sep.target.to_regex())
+        right_sep_fsm = fsm_builder.build_fsm(right_field_sep.suffix)
         left_node = FsmFieldNode(left_field_sep, left_field_fsm + left_sep_fsm)
         right_node = FsmFieldNode(right_field_sep, right_field_fsm + right_sep_fsm)
         frontier_nodes.append((left_node, right_node))
@@ -401,57 +437,79 @@ class FsmBuilder:
         return fsm
 
 
-class TemplateHasNoCollision:
-    """Validate a template has no collision."""
-
-    def __init__(self, fsm_builder: FsmBuilder) -> None:
-        """Initialize the validator."""
-        self._fsm_builder = fsm_builder
-
-    def validate(self, template: TemplateModelMeta) -> None:
-        """Raise ValidityError if template has collision."""
-        collision = compute_collision(template.__chain__, self._fsm_builder)
-        if not collision.has_collision():
-            return
-
-        colliding_frontiers = collision.get_colliding_frontiers()
-
-        token_pairs = ", ".join(
-            [f"({f.left.field_name}, {f.right.field_name})" for f in colliding_frontiers]
-        )
-
-        examples = ", ".join(
-            [example.get_display_string() for example in collision.generate_examples()]
-        )
-
-        error_message = (
-            f"Template {template} has possible collision on following token pairs: "
-            f"{token_pairs}. "
-            f"Example strings: {examples}"
-        )
-        raise ValidityError(error_message)
+T_mod = TypeVar("T_mod", bound="Model")
 
 
-class TemplateHasNoEmptyToken:
-    """Validate a template has no empty token."""
+def validate_template_has_no_collision(
+    fsm_builder: FsmBuilder, template: AbstractTemplate[Any]
+) -> None:
+    """Raise ValidityError if template has collision."""
+    collision = compute_collision(template.get_node().to_chain(), fsm_builder)
+    if not collision.has_collision():
+        return
 
-    def __init__(self, fsm_builder: FsmBuilder) -> None:
-        """Initialize the validator."""
-        self._fsm_builder = fsm_builder
+    colliding_frontiers = collision.get_colliding_frontiers()
 
-    def validate(self, template: TemplateModelMeta) -> None:
-        """Validate the template model."""
-        empty_fields: list[FieldReference] = []
-        for field_sep in template.__chain__.iter_field_seps():
-            field_fsm = self._fsm_builder.build_fsm(field_sep.field.to_regex())
-            if field_fsm.initial in field_fsm.finals:
-                empty_fields.append(field_sep.field)
+    token_pairs = ", ".join(
+        [f"({f.left.path}, {f.right.path})" for f in colliding_frontiers]
+    )
 
-        if not empty_fields:
-            return
+    examples = ", ".join(
+        [example.get_display_string() for example in collision.generate_examples()]
+    )
 
-        fields_names = ", ".join([field.name for field in empty_fields])
-        error_message = (
-            f"Template {template} has fields which can be empty: {fields_names}"
-        )
-        raise ValidityError(error_message)
+    error_message = (
+        f"Template {template} has possible collision on following token pairs: "
+        f"{token_pairs}. "
+        f"Example strings: {examples}"
+    )
+    raise ValidityError(error_message)
+
+
+def validate_template_has_no_empty_token(
+    fsm_builder: FsmBuilder, template: AbstractTemplate[Any]
+) -> None:
+    """Validate the template model."""
+    empty_fields: list[NodeReference] = []
+    for field_sep in template.get_node().to_chain().iter_field_seps():
+        field_fsm = fsm_builder.build_fsm(field_sep.target.to_regex())
+        if field_fsm.initial in field_fsm.finals:
+            empty_fields.append(field_sep)
+
+    if not empty_fields:
+        return
+
+    paths = ", ".join([field.path for field in empty_fields])
+    error_message = f"Template {template} has fields which can be empty: {paths}"
+    raise ValidityError(error_message)
+
+
+class FsmValidationFlag(enum.Flag):
+    """Type of Finite state machine available validation."""
+
+    EMPTY_TOKEN = enum.auto()
+    COLLISION = enum.auto()
+
+    @classmethod
+    def all(cls) -> Self:
+        """Return flags to request all validations."""
+        result = cls(0)
+        for member in cls:
+            result |= member
+        return result
+
+
+def validate(
+    fsm_builder: FsmBuilder,
+    template: AbstractTemplate[Any],
+    flags: FsmValidationFlag | None = None,
+) -> None:
+    """Validate the given template with respect to the given flags."""
+    if not flags:
+        flags = FsmValidationFlag.all()
+
+    if flags & FsmValidationFlag.EMPTY_TOKEN:
+        validate_template_has_no_empty_token(fsm_builder, template)
+
+    if flags & FsmValidationFlag.COLLISION:
+        validate_template_has_no_collision(fsm_builder, template)

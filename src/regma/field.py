@@ -4,21 +4,111 @@ from __future__ import annotations
 
 import abc
 import re
-from typing import TYPE_CHECKING
 from typing import Any
+from typing import Generic
 from typing import TypeVar
 
 from typing_extensions import override
 
-from regma.core import AbstractField
+from regma.core import Node
 from regma.core import Strictness
 from regma.error import DefinitionError
+from regma.error import FormatError
+from regma.error import ParseError
 from regma.error import ValidationError
 
-if TYPE_CHECKING:
-    from regma.model import TemplateModel
+T_field = TypeVar("T_field", bound=Any)
 
-T_field = TypeVar("T_field")
+
+class AbstractField(abc.ABC, Generic[T_field]):
+    """Abstract base for all atomic fields.
+
+    Templates and models bind a field into their chains through a FieldNode.
+    """
+
+    def __init__(self, strictness: Strictness = Strictness.ALL) -> None:
+        """Initialize the field."""
+        self._strictness = strictness
+        self._strict_format = bool(strictness & Strictness.FORMAT)
+        self._strict_parse = bool(strictness & Strictness.PARSE)
+
+    @property
+    def strictness(self) -> Strictness:
+        """Return the strictness of the field."""
+        return self._strictness
+
+    @property
+    @abc.abstractmethod
+    def regex(self) -> re.Pattern[str]:
+        """Return the regex matching the strings of the field."""
+
+    @abc.abstractmethod
+    def get_supported_types(self) -> tuple[type[T_field]]:
+        """Return the supported types of the field."""
+
+    @abc.abstractmethod
+    def validate(self, value: T_field) -> None:
+        """Raising ValidationError if the value is not valid."""
+
+    @abc.abstractmethod
+    def _parse_value(self, raw: str) -> T_field:
+        """Return the parsed value from the given string."""
+
+    @abc.abstractmethod
+    def _format_value(self, value: T_field) -> str:
+        """Return the formatted value for the given string."""
+
+    def parse(self, raw: str) -> T_field:
+        """Parse the value, handling validation."""
+        try:
+            value = self._parse_value(raw)
+        except Exception as e:
+            raise ParseError from e
+
+        if self._strict_parse:
+            try:
+                self.validate(value)
+            except ValidationError as e:
+                raise ParseError from e
+
+        return value
+
+    def format(self, value: T_field) -> str:
+        """Format the value to string, handling validation."""
+        if self._strict_format:
+            try:
+                self.validate(value)
+            except ValidationError as e:
+                raise FormatError from e
+
+        try:
+            return self._format_value(value)
+        except Exception as e:
+            raise FormatError from e
+
+
+class FieldNode(Node[T_field]):
+    """The node of a field, binding it into the chains of templates and models."""
+
+    def __init__(self, field: AbstractField[T_field]) -> None:
+        """Initialize the node of the given field."""
+        self._field = field
+
+    @override
+    def to_regex(self) -> str:
+        return self._field.regex.pattern
+
+    @override
+    def format(self, value: T_field) -> str:
+        return self._field.format(value)
+
+    @override
+    def parse(self, raw: str) -> T_field:
+        return self._field.parse(raw)
+
+    @override
+    def to_chain(self) -> None:
+        return None
 
 
 class PatternField(AbstractField[T_field], abc.ABC):
@@ -28,15 +118,17 @@ class PatternField(AbstractField[T_field], abc.ABC):
         """Initialize the field."""
         super().__init__(strictness)
         self._pattern = pattern
+        self._regex = re.compile(pattern)
 
     @property
     def pattern(self) -> str:
         """Return the pattern for this field."""
         return self._pattern
 
+    @property
     @override
-    def to_regex(self) -> str:
-        return self.pattern
+    def regex(self) -> re.Pattern[str]:
+        return self._regex
 
 
 class StrField(PatternField[str]):
@@ -48,7 +140,7 @@ class StrField(PatternField[str]):
 
     @override
     def validate(self, value: str) -> None:
-        if not re.match(self.pattern, value):
+        if not self._regex.match(value):
             msg = f"Value {value} does not match pattern {self.pattern}"
             raise ValidationError(msg)
 
@@ -193,9 +285,10 @@ class CustomField(AbstractField[T_field]):
         """Return the custom field."""
         return self._custom_field
 
+    @property
     @override
-    def to_regex(self) -> str:
-        return self._custom_field.to_regex()
+    def regex(self) -> re.Pattern[str]:
+        return self._custom_field.regex
 
     @override
     def get_supported_types(self) -> tuple[type[T_field]]:
@@ -207,62 +300,13 @@ class CustomField(AbstractField[T_field]):
 
     @override
     def _parse_value(self, raw: str) -> T_field:
-        return self._custom_field.parse_value(raw)
+        return self._custom_field.parse(raw)
 
     @override
     def _format_value(self, value: T_field) -> str:
-        return self._custom_field.format_value(value)
+        return self._custom_field.format(value)
 
 
 def custom_field(field: AbstractField[T_field]) -> Any:  # noqa: ANN401
     """Return a custom field wrapping the given definition."""
     return CustomField(field)
-
-
-T_field_model = TypeVar("T_field_model", bound="TemplateModel")
-
-
-class ModelField(AbstractField[T_field_model]):
-    """A template model wrapped as a field."""
-
-    def __init__(
-        self, model_cls: type[T_field_model], strictness: Strictness = Strictness.ALL
-    ) -> None:
-        """Initialize the model field."""
-        super().__init__(strictness=strictness)
-        self._model = model_cls
-
-    @property
-    def model(self) -> type[T_field_model]:
-        """Return the model wrapped by this field."""
-        return self._model
-
-    @override
-    def to_regex(self) -> str:
-        return self._model.__chain__.to_regex()
-
-    @override
-    def get_supported_types(self) -> tuple[type[T_field_model]]:
-        return (self._model,)
-
-    @override
-    def validate(self, value: T_field_model) -> None:
-        # Model is self validating
-        pass
-
-    @override
-    def _parse_value(self, raw: str) -> T_field_model:
-        return self._model.parse(raw)
-
-    @override
-    def _format_value(self, value: T_field_model) -> str:
-        return value.format()
-
-    def __getattr__(self, item: str) -> Any:  # noqa: ANN401
-        """Return the attribute of the underlying model class."""
-        return getattr(self._model, item)
-
-
-def reference(model_cls: type[T_field_model]) -> Any:  # noqa: ANN401
-    """Return a field wrapping an existing template model class."""
-    return ModelField(model_cls)
