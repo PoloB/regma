@@ -1,0 +1,67 @@
+name: Benchmark
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+  pull-requests: write   # to comment on the pull request
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+
+  # ── Benchmarks ───────────────────────────────────────────────────────────────
+  # Compares each benchmark's min time with the base branch's, both measured in this
+  # job on the same runner, and comments on the pull request when one is more than
+  # 10% slower. It never blocks the merge.
+  benchmark:
+    name: "benchmark"
+    runs-on: ubuntu-latest
+    env:
+      # Same string hashes in both runs: with random seeds, identical code differed
+      # by up to 10% on the template-definition benchmarks.
+      PYTHONHASHSEED: '0'
+
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 2   # the merge commit and its first parent, the base branch
+
+      - uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b # v8.1.0
+        with:
+          python-version: 3.13
+          enable-cache: 'auto'
+
+      - name: Benchmark the base branch
+        run: |
+          git worktree add base HEAD^1
+          cd base
+          uv run --frozen pytest tests/ --benchmark-only --benchmark-save=base
+
+      - name: Compare with the base branch
+        id: compare
+        continue-on-error: true   # a slowdown only adds a comment, in the next step
+        shell: bash               # with pipefail, so the step fails when pytest does
+        run: >-
+          uv run --frozen pytest tests/ --benchmark-only
+          --benchmark-storage=base/.benchmarks --benchmark-compare
+          --benchmark-compare-fail=min:10% 2>&1 | tee compare.txt
+
+      - name: Comment on the pull request
+        if: steps.compare.outcome == 'failure'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.html_url }}
+          SHA: ${{ github.event.pull_request.head.sha }}
+          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          # Without a slowdown in the output, the comparison itself failed: fail here.
+          slowdowns=$(grep "has failed PercentageRegressionCheck" compare.txt)
+          gh pr comment "$PR" --body "⚠️ Benchmarks more than 10% slower than the base branch at $SHA (min time):
+          ~~~
+          $slowdowns
+          ~~~
+          Full comparison: $RUN"
