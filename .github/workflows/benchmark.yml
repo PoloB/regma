@@ -1,0 +1,104 @@
+name: Benchmark
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+  pull-requests: write   # to comment on the pull request
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+
+  # ── Benchmarks ───────────────────────────────────────────────────────────────
+  # Benchmarks the base branch and the pull request in this job, on the same runner,
+  # and reports each benchmark's min time and change in a pull request comment, with
+  # a warning when one is more than 10% slower. It never blocks the merge.
+  benchmark:
+    name: "benchmark"
+    runs-on: ubuntu-latest
+    env:
+      # Same string hashes in both runs: with random seeds, identical code differed
+      # by up to 10% on the template-definition benchmarks.
+      PYTHONHASHSEED: '0'
+
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 2   # the merge commit and its first parent, the base branch
+
+      - uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b # v8.1.0
+        with:
+          python-version: 3.13
+          enable-cache: 'auto'
+
+      - name: Benchmark the base branch
+        run: |
+          git worktree add base HEAD^1
+          cd base
+          uv run --frozen pytest tests/ --benchmark-only --benchmark-json=../base.json
+
+      - name: Benchmark the pull request
+        run: uv run --frozen pytest tests/ --benchmark-only --benchmark-json=head.json
+
+      - name: Report on the pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.html_url }}
+          BASE_REF: ${{ github.base_ref }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          python3 - <<'EOF' > report.md
+          import json
+          import os
+
+
+          def load(path):
+              with open(path) as file:
+                  return json.load(file)
+
+
+          def duration(seconds):
+              if seconds is None:
+                  return "—"
+              for unit, scale in (("s", 1), ("ms", 1e-3), ("µs", 1e-6)):
+                  if seconds >= scale:
+                      return f"{seconds / scale:.2f} {unit}"
+              return f"{seconds * 1e9:.0f} ns"
+
+
+          base_run, head_run = load("base.json"), load("head.json")
+          base = {b["fullname"]: b["stats"]["min"] for b in base_run["benchmarks"]}
+          head = {b["fullname"]: b["stats"]["min"] for b in head_run["benchmarks"]}
+          ref = os.environ["BASE_REF"]
+          rows, slower = [], 0
+          for fullname in dict.fromkeys([*head, *base]):
+              old, new = base.get(fullname), head.get(fullname)
+              if old is None or new is None:
+                  change = "removed" if new is None else "new"
+              else:
+                  percent = (new / old - 1) * 100
+                  slower += percent > 10
+                  change = f"{percent:+.1f}%" + (" ⚠️" if percent > 10 else "")
+              name = fullname.split("::")[-1]
+              rows.append(f"| `{name}` | {duration(old)} | {duration(new)} | {change} |")
+
+          print("### Benchmarks\n")
+          if slower:
+              plural = "s" if slower > 1 else ""
+              print(f"⚠️ **{slower} benchmark{plural} more than 10% slower than `{ref}`**\n")
+          print(
+              f"Min time per call, `{ref}` at {base_run['commit_info']['id']} and this"
+              f" pull request at {os.environ['HEAD_SHA']}, measured on the same runner:\n"
+          )
+          print(f"| Benchmark | `{ref}` | This pull request | Change |")
+          print("|:--|--:|--:|--:|")
+          print(*rows, sep="\n")
+          print(f"\n[All statistics]({os.environ['RUN_URL']})")
+          EOF
+          # Edits the report this workflow posted on an earlier push, if any.
+          gh pr comment "$PR" --edit-last --create-if-none --body-file report.md
