@@ -82,7 +82,20 @@ def test_collection_keeps_groups_of_templates_apart() -> None:
 
     assert collection.parse("x_x") == {"a": "x"}
     assert collection.parse("x_y/x_y") == {"pair": {"a": "x", "b": "y"}}
-    assert collection.parse("x_y/x_z") == {"a": "x", "b": "y"}
+    assert collection.parse("x_y") == {"a": "x", "b": "y"}
+    with pytest.raises(ParseError):
+        collection.parse("x_y/x_z")
+
+
+def test_collection_matches_whole_string() -> None:
+    """A template matching only the start of a string shall not parse it."""
+    collection = TemplateCollection(
+        Template("{a}", a=word), Template("{a}/{b}", a=word, b=word)
+    )
+
+    assert collection.parse("x/y") == {"a": "x", "b": "y"}
+    with pytest.raises(ParseError):
+        collection.parse("x/y/")
 
 
 def test_collection_tries_next_templates_when_value_is_invalid() -> None:

@@ -88,7 +88,7 @@ def _match_groups(regex: re.Pattern[str], raw: str) -> dict[str, str]:
     Raises:
         ParseError: the regex does not match the string.
     """
-    data = regex.match(raw)
+    data = regex.fullmatch(raw)
     if not data:
         msg = f"Template regex {regex.pattern} does not match {raw}."
         raise ParseError(msg)

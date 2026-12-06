@@ -14,11 +14,6 @@ if TYPE_CHECKING:
 
     from regma.template import AbstractTemplate
 
-# Trying a template of a regex resets the groups of the templates before it, so matching
-# slows down with the square of the number of groups: the templates are split into
-# regexes of a bounded number of groups.
-_MAX_GROUPS = 100
-
 
 class TemplateCollection:
     """An ordered collection of templates, parsing a string with the first matching one.
@@ -50,32 +45,22 @@ class TemplateCollection:
         self._templates = templates
         self._nodes = [template.get_node() for template in templates]
         # The paths of the groups of each template from the template, by group name in
-        # the regexes
+        # the regex
         self._group_paths: list[dict[str, str]] = []
-        self._regexes: list[re.Pattern[str]] = []
         alternatives: list[str] = []
-        group_count = 0
         for index, node in enumerate(self._nodes):
-            node_regex = node.regex
-            node_group_count = node_regex.groups + 1
-            if alternatives and group_count + node_group_count > _MAX_GROUPS:
-                self._regexes.append(re.compile("|".join(alternatives)))
-                alternatives = []
-                group_count = 0
-
             # The template matches in a group named after its index, which its own
             # groups go through to keep apart from the ones of the other templates
             chain = node.to_chain().through_path(f"_{index}")
             alternatives.append(f"(?P<_{index}>{chain.to_regex()})")
-            group_count += node_group_count
             self._group_paths.append(
                 {
                     f"_{index}__{group_name}": group_name.replace("__", ".")
-                    for group_name in node_regex.groupindex
+                    for group_name in node.regex.groupindex
                 }
             )
 
-        self._regexes.append(re.compile("|".join(alternatives)))
+        self._regex = re.compile("|".join(alternatives))
 
     def __iter__(self) -> Iterator[AbstractTemplate[Any]]:
         """Iterate over the templates of the collection, in the order they are tried."""
@@ -87,26 +72,23 @@ class TemplateCollection:
         Raises:
             ParseError: no template parses the string.
         """
-        for regex in self._regexes:
-            match = regex.match(raw)
-            if match is None or match.lastgroup is None:
-                continue
+        match = self._regex.fullmatch(raw)
+        if match is None or match.lastgroup is None:
+            msg = f"No template of the collection parses {raw!r}"
+            raise ParseError(msg)
 
-            index = int(match.lastgroup[1:])
-            try:
-                return self._nodes[index].parse_groups(
-                    {
-                        path: match[name]
-                        for name, path in self._group_paths[index].items()
-                    }
-                )
-            except ParseError:
-                # The first template matching the string can find a value which is not
-                # valid for its fields, the next templates are then tried in turn
-                for node in self._nodes[index + 1 :]:
-                    with contextlib.suppress(ParseError):
-                        return node.parse(raw)
-            break
+        index = int(match.lastgroup[1:])
+        groups = {path: match[name] for name, path in self._group_paths[index].items()}
+        try:
+            return self._nodes[index].parse_groups(groups)
+        except ParseError:
+            pass
+
+        # The first template matching the string can find a value which is not valid for
+        # its fields, the next templates are then tried in turn
+        for node in self._nodes[index + 1 :]:
+            with contextlib.suppress(ParseError):
+                return node.parse(raw)
 
         msg = f"No template of the collection parses {raw!r}"
         raise ParseError(msg)
