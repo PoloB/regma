@@ -174,7 +174,13 @@ def test_str_field_regex() -> None:
 
 def test_str_field_extract_value() -> None:
     """Parsing of value shall return the given value."""
-    assert StrField("").parse("anything") == "anything"
+    assert StrField(".*").parse("anything") == "anything"
+
+
+def test_str_field_matches_whole_value() -> None:
+    """A value matching only the start of the pattern shall not parse."""
+    with pytest.raises(ParseError):
+        StrField("[a-z]+").parse("abc123")
 
 
 def test_str_field_format() -> None:

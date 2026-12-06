@@ -521,6 +521,12 @@ def test_model_parse_fail_raises_parse_error() -> None:
         complex_template.parse("/nope/foo_2foo_1")
 
 
+def test_model_parse_matches_whole_string() -> None:
+    """A string with text after the model template shall not parse."""
+    with pytest.raises(ParseError):
+        complex_template.parse("/root/foo_2_foo_1/extra")
+
+
 def test_model_parse_validates_what_regex_cannot_express() -> None:
     """Models shall raise ParseError if a value matches the regex but is not valid."""
 

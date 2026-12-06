@@ -135,6 +135,14 @@ def test_template_parse_fail() -> None:
         template.parse("abc")
 
 
+def test_template_parse_matches_whole_string() -> None:
+    """A string with text after the template shall not parse."""
+    template = Template("{a}/{b}", a=StrField("[a-z]+"), b=StrField("[a-z]+"))
+
+    with pytest.raises(ParseError):
+        template.parse("x/y/z")
+
+
 def test_template_parses_values_of_nested_templates() -> None:
     """The value of a template token shall be the value of that template."""
     number = Template("{n}", n=integer())

@@ -122,6 +122,16 @@ class AbstractTemplateNode(Node[T_value]):
         """Return the chain of the pattern of the template."""
 
     @abc.abstractmethod
+    def parse_groups(self, groups: dict[str, str]) -> T_value:
+        """Return the value of the template from the strings which its groups match.
+
+        The groups are keyed by their dotted paths from the template.
+
+        Raises:
+            ParseError: a string holds a value which is not valid for its field.
+        """
+
+    @abc.abstractmethod
     def get_value(self, value: T_value, path: str) -> object:
         """Return the value reached by the path from the value of the template."""
 
@@ -223,9 +233,10 @@ class TemplateNode(AbstractTemplateNode[dict[str, Any]]):
 
     @override
     def parse(self, raw: str) -> dict[str, Any]:
-        return self._parse_groups(_match_groups(self._regex, raw))
+        return self.parse_groups(_match_groups(self._regex, raw))
 
-    def _parse_groups(self, groups: dict[str, str]) -> dict[str, Any]:
+    @override
+    def parse_groups(self, groups: dict[str, str]) -> dict[str, Any]:
         """Return the value of the template from the strings which its groups match.
 
         The groups are keyed by their paths from the template. The ones of a model or
@@ -245,8 +256,7 @@ class TemplateNode(AbstractTemplateNode[dict[str, Any]]):
             elif token_name in self._templates:
                 # The group of a template token holds its whole string
                 del sub_groups[""]
-                template: TemplateNode = self._templates[token_name]
-                values[token_name] = template._parse_groups(sub_groups)
+                values[token_name] = self._templates[token_name].parse_groups(sub_groups)
             else:
                 values[token_name] = self._nodes[token_name].parse(sub_groups[""])
 

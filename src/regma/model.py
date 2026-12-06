@@ -67,11 +67,12 @@ def _nest_dict(data: dict[str, Any]) -> dict[str, Any]:
     data_by_parent: dict[str, dict[str, Any]] = collections.defaultdict(dict)
     for path, value in data.items():
         parent, _, sub_path = path.partition(".")
-        if sub_path:
-            data_by_parent[parent][sub_path] = value
-            nested_data.setdefault(parent, None)
-        else:
+        if not sub_path:
             nested_data[path] = value
+            continue
+
+        data_by_parent[parent][sub_path] = value
+        nested_data.setdefault(parent, None)
 
     # The paths through a key take over a value given to the key itself
     for parent, sub_data in data_by_parent.items():
@@ -215,11 +216,11 @@ class Model(metaclass=ModelMeta, fsm_validation=True):
                 all_kwargs[field_name] = value
 
         for field_name in field_names:
-            if field_name in all_kwargs:
-                setattr(self, field_name, all_kwargs[field_name])
-            else:
+            if field_name not in all_kwargs:
                 msg = f"Missing required field: '{field_name}'"
                 raise TypeError(msg)
+
+            setattr(self, field_name, all_kwargs[field_name])
 
     def __eq__(self, other: object) -> bool:
         """Return true if two models are equal (have the same values)."""
@@ -309,13 +310,14 @@ class Model(metaclass=ModelMeta, fsm_validation=True):
         data: dict[str, Any] = {}
         for field_name in self.__fields__:
             value = getattr(self, field_name)
-            if field_name in self.__model_refs__:
-                data.update(
-                    (f"{field_name}.{path}", sub_value)
-                    for path, sub_value in value.to_flat_dict().items()
-                )
-            else:
+            if field_name not in self.__model_refs__:
                 data[field_name] = value
+                continue
+
+            data.update(
+                (f"{field_name}.{path}", sub_value)
+                for path, sub_value in value.to_flat_dict().items()
+            )
 
         return data
 
@@ -369,7 +371,11 @@ class ModelTemplateNode(AbstractTemplateNode[T_mod]):
 
     @override
     def parse(self, raw: str) -> T_mod:
-        return self._model.from_flat_dict(_match_groups(self._regex, raw))
+        return self.parse_groups(_match_groups(self._regex, raw))
+
+    @override
+    def parse_groups(self, groups: dict[str, str]) -> T_mod:
+        return self._model.from_flat_dict(groups)
 
     @override
     def get_sub_chain(self, path: str) -> Chain:
