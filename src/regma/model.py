@@ -369,7 +369,11 @@ class ModelTemplateNode(AbstractTemplateNode[T_mod]):
 
     @override
     def parse(self, raw: str) -> T_mod:
-        return self._model.from_flat_dict(_match_groups(self._regex, raw))
+        return self.parse_groups(_match_groups(self._regex, raw))
+
+    @override
+    def parse_groups(self, groups: dict[str, str]) -> T_mod:
+        return self._model.from_flat_dict(groups)
 
     @override
     def get_sub_chain(self, path: str) -> Chain:

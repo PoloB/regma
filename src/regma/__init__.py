@@ -1,5 +1,6 @@
 """Object-based, bidirectional string templating with declarative result types."""
 
+from regma.collection import TemplateCollection
 from regma.core import Delimiter
 from regma.core import Strictness
 from regma.error import DefinitionError
@@ -26,6 +27,7 @@ __all__ = [
     "RegmaError",
     "Strictness",
     "Template",
+    "TemplateCollection",
     "choice",
     "custom_field",
     "integer",

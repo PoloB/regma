@@ -5,6 +5,7 @@ from __future__ import annotations
 import collections
 import dataclasses
 import enum
+import itertools
 import sys
 from typing import TYPE_CHECKING
 from typing import Any
@@ -22,6 +23,7 @@ if TYPE_CHECKING:
 
     from regma.chain import Chain
     from regma.chain import NodeReference
+    from regma.collection import TemplateCollection
     from regma.model import Model
     from regma.template import AbstractTemplate
 
@@ -513,3 +515,60 @@ def validate(
 
     if flags & FsmValidationFlag.COLLISION:
         validate_template_has_no_collision(fsm_builder, template)
+
+
+def _get_chain_fsm(fsm_builder: FsmBuilder, chain: Chain) -> greenery.Fsm:
+    """Return the automaton matching the strings of the chain.
+
+    Each use of a token gets an automaton of its own, as if it could match another
+    string than its other uses.
+    """
+
+    def iter_fsms(chain: Chain) -> Iterator[greenery.Fsm]:
+        """Yield the automata matching in turn the chars and fields of the chain."""
+        for char in chain.start_prefix:
+            yield greenery.fsm.from_charclass(greenery.Charclass(char))
+
+        for reference in chain.iter_field_seps():
+            sub_chain = reference.target.to_chain()
+            if sub_chain is None:
+                yield fsm_builder.build_fsm(reference.target.to_regex())
+            else:
+                yield from iter_fsms(sub_chain)
+
+            for char in reference.suffix:
+                yield greenery.fsm.from_charclass(greenery.Charclass(char))
+
+    return greenery.Fsm.concatenate(*iter_fsms(chain))
+
+
+def validate_collection_has_no_overlap(
+    fsm_builder: FsmBuilder, collection: TemplateCollection
+) -> None:
+    """Raise ValidityError if two templates of the collection can match the same string.
+
+    The automata of each pair of templates are intersected, the shortest string of the
+    intersection being given as example. A token used more than once in a template is
+    matched as if each use could match a different string, so templates are also
+    reported when they could only match the same string that way.
+    """
+    fsm_by_node = {
+        template.get_node(): _get_chain_fsm(fsm_builder, template.get_node().to_chain())
+        for template in collection
+    }
+    overlaps: list[str] = []
+    for (left, left_fsm), (right, right_fsm) in itertools.combinations(
+        fsm_by_node.items(), 2
+    ):
+        intersection = left_fsm.intersection(right_fsm)
+        if not intersection.empty():
+            overlaps.append(
+                f"{left.get_pattern()!r} and {right.get_pattern()!r} both match "
+                f"{_generate_example(intersection)!r}"
+            )
+
+    if overlaps:
+        msg = "\n".join(
+            ["Templates of the collection can match the same strings:", *overlaps]
+        )
+        raise ValidityError(msg)
